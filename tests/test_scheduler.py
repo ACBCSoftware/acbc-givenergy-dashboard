@@ -235,6 +235,130 @@ def test_compute_rejects_three_phase():
         pass
 
 
+# ── Battery pause (HR 318) on AC-coupled ─────────────────────────────────────
+
+_ORIG = {k: getattr(ds, k) for k in ("_hr_read", "_log_event", "_last_soc",
+         "SCHEDULER_BASELINE_SOC_RESERVE", "SCHEDULER_ENABLED", "_detect_inverter",
+         "_log_control", "_inverter_profile")}
+
+def _restore():
+    for k, v in _ORIG.items():
+        setattr(ds, k, v)
+
+def _ac():
+    ds._detect_inverter = lambda: (0x11, "single_phase_ac_coupled", "AC Coupled Inverter")
+
+def test_ac_hold_pauses_discharge_last():
+    """AC3.0 hold = Eco settings + HR 318 = 2, written last."""
+    _ac()
+    ds._last_soc, ds.SCHEDULER_BASELINE_SOC_RESERVE = 90, 40
+    _, w, summary = ds._sched_compute_writes({"mode": "hold"})
+    regs = dict(w)
+    assert w[-1] == (318, 2)
+    assert regs[27] == 1 and regs[59] == 1 and regs[96] == 0
+    assert regs[110] == 40                 # SOC above reserve: reserve unchanged
+    assert regs[_HR56] == regs[_HR57] == regs[_HR94] == regs[_HR95] == 0
+    assert "paused" in summary
+    _restore()
+
+def test_ac_hold_caps_reserve_at_soc():
+    """A reserve above the SOC trickle-charges from the grid, so cap it."""
+    _ac()
+    ds._last_soc, ds.SCHEDULER_BASELINE_SOC_RESERVE = 31, 40
+    _, w, _ = ds._sched_compute_writes({"mode": "hold"})
+    assert dict(w)[110] == 31
+    ds._last_soc = None
+    _, w, _ = ds._sched_compute_writes({"mode": "hold"})
+    assert dict(w)[110] == 40              # SOC unknown: baseline reserve
+    _restore()
+
+def test_ac_other_modes_clear_pause_first():
+    _ac()
+    ds.SCHEDULER_BASELINE = "eco"
+    for d in ({"mode": "charge", "target_soc": 95, "slot_start": "02:00", "slot_end": "05:00"},
+              {"mode": "export", "stop_soc": 40, "slot_start": "16:00", "slot_end": "19:00"},
+              {"mode": "baseline"}):
+        _, w, _ = ds._sched_compute_writes(d)
+        assert w[0] == (318, 0), d["mode"]
+        assert [r for r, _ in w].count(318) == 1
+
+def test_floor_capped_at_soc_for_export_and_eco():
+    _ac()
+    ds.SCHEDULER_BASELINE = "eco"
+    ds._last_soc, ds.SCHEDULER_BASELINE_SOC_RESERVE = 18, 40
+    _, w, _ = ds._sched_compute_writes({"mode": "baseline"})
+    assert dict(w)[110] == 18
+    _, w, _ = ds._sched_compute_writes(
+        {"mode": "export", "stop_soc": 40, "slot_start": "16:00", "slot_end": "19:00"})
+    assert dict(w)[110] == 18
+    ds._last_soc = 83
+    _, w, _ = ds._sched_compute_writes({"mode": "baseline"})
+    assert dict(w)[110] == 40
+    _restore()
+
+def test_limit_marked_provisional_until_capacity_known():
+    _ac()
+    ds._inverter_profile = "single_phase_ac_coupled"
+    orig_cap, orig_write = ds._limit_capacity_wh, ds._hr_write
+    ds._hr_write = lambda *a, **k: None
+    ds._log_control = lambda *a, **k: None
+    ds._sched_applied_regs.clear()
+    try:
+        ds._limit_capacity_wh = lambda: None
+        ds._sched_apply({"mode": "charge", "target_soc": 20, "power_pct": 17,
+                         "slot_start": "19:00", "slot_end": "00:00"})
+        assert ds._sched_limit_provisional
+        assert ds._sched_applied_regs[111] == 17      # old-scale fallback
+        ds._limit_capacity_wh = lambda: 19000.0
+        ds._sched_apply({"mode": "charge", "target_soc": 20, "power_pct": 17,
+                         "slot_start": "19:00", "slot_end": "00:00"})
+        assert not ds._sched_limit_provisional
+        assert ds._sched_applied_regs[111] == 5       # 34% of 3 kW on 19 kWh
+    finally:
+        ds._limit_capacity_wh, ds._hr_write = orig_cap, orig_write
+        ds._sched_applied_regs.clear()
+        _restore()
+
+def test_ac_storage_baseline_pauses():
+    _ac()
+    ds.SCHEDULER_BASELINE = "storage"
+    _, w, summary = ds._sched_compute_writes({"mode": "baseline"})
+    assert w[-1] == (318, 2) and "paused" in summary
+    ds.SCHEDULER_BASELINE = "eco"
+
+def test_non_ac_never_writes_pause():
+    _gen2()
+    for d in ({"mode": "hold"}, {"mode": "baseline"},
+              {"mode": "export", "stop_soc": 20, "slot_start": "16:00", "slot_end": "19:00"}):
+        _, w, _ = ds._sched_compute_writes(d)
+        assert 318 not in dict(w)
+
+# ── Drift check ───────────────────────────────────────────────────────────────
+
+def _drift_setup(expected, applied, inverter):
+    ds.SCHEDULER_ENABLED = True
+    ds._sched_applied_sig = "x"
+    ds._sched_expected_regs.clear(); ds._sched_expected_regs.update(expected)
+    ds._sched_applied_regs.clear(); ds._sched_applied_regs.update(applied)
+    ds._hr_read = lambda slave, base, count, timeout=5.0: [inverter.get(base + i, 0) for i in range(count)]
+    ds._log_event = lambda *a, **k: None
+
+def test_drift_ignores_registers_outside_current_block():
+    """HR 116 left from a charge block must not be flagged during an export."""
+    _drift_setup({59: 1, 27: 0}, {59: 1, 27: 0, 116: 95}, {59: 1, 27: 0, 116: 24})
+    ds._sched_drift_check()
+    assert ds._sched_applied_sig == "x"
+    _restore()
+
+def test_drift_makes_reapply_rewrite_the_register():
+    """A drifted register must be re-sent, not skipped by the delta write."""
+    _drift_setup({318: 2, 59: 1}, {318: 2, 59: 1}, {318: 0, 59: 1})
+    ds._sched_drift_check()
+    assert ds._sched_applied_sig is None
+    assert ds._sched_applied_regs[318] == 0     # so the delta sees 0 != 2 and re-sends
+    _restore()
+
+
 def _run():
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

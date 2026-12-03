@@ -3291,6 +3291,19 @@ _DTC_ONE_MODEL_NAME = {
 _EPS_MODELS    = ("AC Coupled Inverter", "All in One")
 _HR_ENABLE_EPS = 317
 
+# Battery pause (HR 318): 0 = off, 1 = pause charge, 2 = pause discharge, 3 = both.
+# This is the "Pause Battery" setting under Remote Control on givenergy.cloud, and
+# the only real hold on a GIV-AC3.0. Live test 3 Dec 2026: in Eco the battery was
+# covering the house at ~980 W; HR 318 = 2 dropped it to ~58 W standby within a
+# minute with the grid taking the house, and HR 318 = 0 brought ~950 W straight
+# back. HR 59 = 0 and HR 59 = 1-with-no-slot both failed to hold on that unit.
+# The pause window (HR 319/320) is refused there (exception 0x43 on every write)
+# and 00:00-00:00 already means "always", so the window is never written: the
+# scheduler switches HR 318 itself at block edges. Only confirmed on AC-coupled.
+_HR_BATTERY_PAUSE      = 318
+_PAUSE_OFF, _PAUSE_DISCHARGE = 0, 2
+_PAUSE_PROFILES        = ("single_phase_ac_coupled",)
+
 
 # Models we must not write to. An EMS plant controller (DTC 0x5x) keeps its
 # schedule in a separate plant register block (HR 2040+, givenergy-modbus
@@ -4034,6 +4047,18 @@ def _sched_load_rules() -> list:
              "target_soc": r["target_soc"], "power_pct": r["power_pct"],
              "predictive": bool(r["predictive"])} for r in rows]
 
+def _sched_floor(floor: int) -> int:
+    """A reserve / stop level no higher than the battery's SOC right now. A reserve
+    above the SOC makes the inverter trickle-charge from the grid towards it (~290 W
+    on a GIV-AC3.0, 3 Dec 2026) - day-rate import nobody asked for. Capped, the
+    battery just holds where it is. Read when a block is applied (block edges and
+    drift re-applies), so a block entered above the floor keeps the full floor."""
+    floor = max(4, min(100, int(floor)))
+    if _last_soc is not None:
+        floor = max(4, min(floor, int(_last_soc)))
+    return floor
+
+
 def _sched_compute_writes(desired: dict):
     """Translate a desired-state dict into (slave, [(reg,val),...], summary).
     Writes charge/discharge slot registers so the firmware will actually allow
@@ -4053,6 +4078,11 @@ def _sched_compute_writes(desired: dict):
     pct  = max(0, min(50, int(desired.get("power_pct", 50))))
     _chrg_limit_reg, _chrg_limit_val = _limit_pct_to_reg("charge",    pct * 2, profile)
     _dchg_limit_reg, _dchg_limit_val = _limit_pct_to_reg("discharge", pct * 2, profile)
+    # Where the battery pause exists, every mode but a hold clears it FIRST: a pause
+    # left over from a hold block would otherwise block the export or the Eco
+    # discharge that follows. Empty on hardware without it (old behaviour).
+    has_pause = profile in _PAUSE_PROFILES
+    pause_off = [(_HR_BATTERY_PAUSE, _PAUSE_OFF)] if has_pause else []
 
     if mode == "charge":
         target = max(4, min(100, int(desired.get("target_soc", 100))))
@@ -4063,7 +4093,8 @@ def _sched_compute_writes(desired: dict):
         # convert via minutes so _mins_to_hhmm can apply the 00:00→00:01 clamp.
         cs = _mins_to_hhmm(_hhmm_to_min(desired.get("slot_start", "00:01")))
         ce = _mins_to_hhmm(_hhmm_to_min(desired.get("slot_end",   "00:01")))
-        w  = [(_CHARGE_SLOT_HR[0][0], cs),   # HR 94  charge slot 1 start
+        w  = pause_off + [
+              (_CHARGE_SLOT_HR[0][0], cs),   # HR 94  charge slot 1 start
               (_CHARGE_SLOT_HR[0][1], ce),   # HR 95  charge slot 1 end
               (_HR["ENABLE_DISCHARGE"],                          0),
               (_HR["BATTERY_POWER_MODE"],                        1),   # demand / eco
@@ -4081,12 +4112,13 @@ def _sched_compute_writes(desired: dict):
             summary = f"Charge to {target}% at {pct}% power"
 
     elif mode == "export":
-        stop = max(4, min(100, int(desired.get("stop_soc", 4))))
+        stop = _sched_floor(desired.get("stop_soc", 4))
         # Discharge slot FIRST — firmware requires an active discharge slot for
         # forced grid export (eco OFF + HR59=1 without a slot = idle, not export).
         dstart = _mins_to_hhmm(_hhmm_to_min(desired.get("slot_start", "00:01")))
         dend   = _mins_to_hhmm(_hhmm_to_min(desired.get("slot_end",   "00:01")))
-        w  = [(_DISCHARGE_SLOT_HR[0][0], dstart),   # HR 56  discharge slot 1 start
+        w  = pause_off + [
+              (_DISCHARGE_SLOT_HR[0][0], dstart),   # HR 56  discharge slot 1 start
               (_DISCHARGE_SLOT_HR[0][1], dend),      # HR 57  discharge slot 1 end
               (_HR["ENABLE_CHARGE"],               0),
               (_HR["BATTERY_POWER_MODE"],           0),   # 0 = export / max-power
@@ -4094,6 +4126,22 @@ def _sched_compute_writes(desired: dict):
               (_dchg_limit_reg,           _dchg_limit_val),
               (_HR["ENABLE_DISCHARGE"],             1)]
         summary = f"Export at {pct}% power, stop at {stop}% SOC"
+
+    elif mode == "hold" and has_pause:
+        # A real hold: Eco settings (so solar surplus still charges the battery)
+        # with discharge paused, and the reserve capped at the SOC (_sched_floor).
+        reserve = _sched_floor(SCHEDULER_BASELINE_SOC_RESERVE)
+        w = [(_CHARGE_SLOT_HR[0][0],    0),   # HR 94  charge slot 1 start → disabled
+             (_CHARGE_SLOT_HR[0][1],    0),   # HR 95  charge slot 1 end   → disabled
+             (_DISCHARGE_SLOT_HR[0][0], 0),   # HR 56  discharge slot 1 start → disabled
+             (_DISCHARGE_SLOT_HR[0][1], 0),   # HR 57  discharge slot 1 end   → disabled
+             (_HR["ENABLE_CHARGE"],        0),
+             (_HR["ENABLE_CHARGE_TARGET"], 0),
+             (_HR["BATTERY_POWER_MODE"],   1),   # demand / eco, never export
+             (_HR["BATTERY_SOC_RESERVE"], reserve),
+             (_HR["ENABLE_DISCHARGE"],     1),
+             (_HR_BATTERY_PAUSE, _PAUSE_DISCHARGE)]   # last: Eco is set up, then paused
+        summary = "Hold charge (battery paused)"
 
     elif mode == "hold":
         w = [(_HR["ENABLE_CHARGE"],        0),
@@ -4106,14 +4154,23 @@ def _sched_compute_writes(desired: dict):
         summary = "Hold charge"
 
     else:   # baseline (also used for cleanup when master is switched off)
-        reserve = max(4, min(100, SCHEDULER_BASELINE_SOC_RESERVE))
+        reserve = _sched_floor(SCHEDULER_BASELINE_SOC_RESERVE)
         slot_clears = [
             (_CHARGE_SLOT_HR[0][0],    0),   # HR 94  charge slot 1 start → disabled
             (_CHARGE_SLOT_HR[0][1],    0),   # HR 95  charge slot 1 end   → disabled
             (_DISCHARGE_SLOT_HR[0][0], 0),   # HR 56  discharge slot 1 start → disabled
             (_DISCHARGE_SLOT_HR[0][1], 0),   # HR 57  discharge slot 1 end   → disabled
         ]
-        if SCHEDULER_BASELINE == "storage":
+        if SCHEDULER_BASELINE == "storage" and has_pause:
+            w = slot_clears + [
+                (_HR["ENABLE_CHARGE"],        0),
+                (_HR["ENABLE_CHARGE_TARGET"], 0),
+                (_HR["BATTERY_POWER_MODE"],   1),
+                (_HR["BATTERY_SOC_RESERVE"], reserve),
+                (_HR["ENABLE_DISCHARGE"],     1),
+                (_HR_BATTERY_PAUSE, _PAUSE_DISCHARGE)]
+            summary = "Baseline: Storage (battery paused)"
+        elif SCHEDULER_BASELINE == "storage":
             w = slot_clears + [
                 (_HR["ENABLE_CHARGE"],        0),
                 (_HR["ENABLE_CHARGE_TARGET"], 0),
@@ -4121,7 +4178,7 @@ def _sched_compute_writes(desired: dict):
                 (_HR["BATTERY_SOC_RESERVE"], reserve)]
             summary = "Baseline: Storage (hold charge)"
         else:   # eco
-            w = slot_clears + [
+            w = pause_off + slot_clears + [
                 (_HR["ENABLE_CHARGE"],        0),
                 (_HR["ENABLE_CHARGE_TARGET"], 0),
                 (_HR["BATTERY_POWER_MODE"],   1),   # demand / eco
@@ -4136,6 +4193,8 @@ _SCHED_WRITE_GAP   = 0.5     # small gap between writes (manual control works ba
                             # a little spacing is just belt-and-braces).
 _sched_applied_sig  = None        # signature of the last successfully-applied desired
 _sched_applied_regs: dict = {}    # reg → last value we wrote, for delta writes
+_sched_expected_regs: dict = {}   # reg → value the CURRENT block wants (drift check)
+_sched_limit_provisional = False  # last apply wrote a power limit before the capacity was known
 _sched_was_enabled  = False
 _sched_last_status  = "idle"      # surfaced on /api/data: idle | applying | summary | error
 _sched_hold_until   = 0.0         # epoch: a one-off "hold the charge until" (Alexa), not persisted
@@ -4367,7 +4426,20 @@ def _quick_action_do(action: str):
         else:
             dchg_limit_restore = _snap(dchg_limit_reg, 50)   # 50 = 0.5C, full rate
         stop  = max(4, SCHEDULER_BASELINE_SOC_RESERVE)
-        writes = [
+        # A battery pause (a scheduler hold, or the cloud's Pause Battery) would
+        # block the discharge, so clear it first and put it back afterwards. If
+        # it can't be read, restore 0: a running scheduler re-pauses within one
+        # drift check (5 min) if its block is a hold.
+        pause_writes, pause_restore = [], []
+        if profile in _PAUSE_PROFILES:
+            try:
+                pause_was = _hr_read(slave, _HR_BATTERY_PAUSE, 1)[0]
+            except Exception as exc:
+                log.warning("Quick action: HR 318 read failed (%s) -- will restore 0", exc)
+                pause_was = _PAUSE_OFF
+            pause_writes  = [(_HR_BATTERY_PAUSE, _PAUSE_OFF)]
+            pause_restore = [[_HR_BATTERY_PAUSE, pause_was]]
+        writes = pause_writes + [
             (s_hr,                                                   cs),
             (e_hr,                                                   ce),
             (_HR["ENABLE_CHARGE"],                                    0),
@@ -4384,7 +4456,7 @@ def _quick_action_do(action: str):
             [_HR["BATTERY_SOC_RESERVE"],        _snap(_HR["BATTERY_SOC_RESERVE"],        4)],
             [dchg_limit_reg,                    dchg_limit_restore],
             [_HR["ENABLE_DISCHARGE"],           _snap(_HR["ENABLE_DISCHARGE"],           1)],
-        ]
+        ] + pause_restore
         label = (f"Quick discharge started: slot {cs:04d}-{ce:04d}, stop {stop}% SOC, "
                  f"power {QUICK_DISCHARGE_POWER_PCT}% (HR {dchg_limit_reg} = {pct})")
 
@@ -4556,8 +4628,15 @@ def _sched_apply(desired: dict) -> None:
     1–4 writes per block change. On failure _sched_applied_sig is left unchanged so the 15s
     loop retries (writes are idempotent absolute sets, and the delta means a retry only
     re-sends what hasn't landed yet)."""
-    global _sched_applied_sig, _sched_last_status
+    global _sched_applied_sig, _sched_last_status, _sched_limit_provisional
     try:
+        # Straight after a restart the battery capacity isn't read yet, so a C-rate
+        # limit falls back to the old 0-50 scale - a "17% power" charge ran at the
+        # full 2.9 kW on a 19 kWh bank (3 Dec 2026). Note it; the loop re-applies
+        # once the capacity is known and the delta re-sends just the limit.
+        _sched_limit_provisional = (desired.get("mode") in ("charge", "export")
+                                    and not _limit_uses_ac_pair(_inverter_profile)
+                                    and _limit_capacity_wh() is None)
         slave, writes, summary = _sched_compute_writes(desired)
     except Exception as exc:
         _sched_last_status = f"error: {exc}"
@@ -4565,6 +4644,8 @@ def _sched_apply(desired: dict) -> None:
         return
     pending = [(r, v) for r, v in writes if _sched_applied_regs.get(r) != v]   # delta
     if not pending:
+        _sched_expected_regs.clear()
+        _sched_expected_regs.update(writes)
         _sched_applied_sig = json.dumps(desired, sort_keys=True)
         return                                        # already in the wanted state
 
@@ -4585,6 +4666,8 @@ def _sched_apply(desired: dict) -> None:
         log.warning("Scheduler apply failed (will retry): %s", exc)
 
     if ok:
+        _sched_expected_regs.clear()
+        _sched_expected_regs.update(writes)
         _sched_applied_sig = json.dumps(desired, sort_keys=True)
         _sched_last_status = summary
         _log_control("scheduler", desired, True, "Scheduler: " + summary)
@@ -4612,9 +4695,12 @@ def _sched_drift_check():
     Runs every 5 minutes so external changes (GE app, HA, cloud portal, inverter reset)
     are corrected within that window rather than waiting for the next block boundary."""
     global _sched_applied_sig
-    if not SCHEDULER_ENABLED or not _sched_applied_regs or _sched_applied_sig is None:
+    if not SCHEDULER_ENABLED or not _sched_expected_regs or _sched_applied_sig is None:
         return
-    snap = dict(_sched_applied_regs)   # thread-safe snapshot
+    # Only the current block's registers: checking everything ever written flagged
+    # registers this block doesn't set (HR 116 during an export, which the AC3.0
+    # changes itself) and "re-applied" every 5 minutes without fixing anything.
+    snap = dict(_sched_expected_regs)   # thread-safe snapshot
     slave = _inverter_slave if _inverter_slave else 0x11
     drifted = []
     try:
@@ -4630,7 +4716,11 @@ def _sched_drift_check():
         detail = ", ".join(f"HR{r}={a}(exp {e})" for r, e, a in drifted)
         log.warning("Scheduler: state drift detected — re-applying (%s)", detail)
         _log_event("info", "Scheduler: state drift detected — re-applying")
-        _sched_applied_sig = None   # force full re-apply on next 15 s tick
+        # Record what the inverter really holds, or the delta write would think
+        # these were already written and skip them (the drift was never fixed).
+        for reg, _exp, actual in drifted:
+            _sched_applied_regs[reg] = actual
+        _sched_applied_sig = None   # force re-apply on next 15 s tick
 
 
 def _sched_drift_loop():
@@ -4659,6 +4749,9 @@ def _scheduler_loop():
                 want = _sched_desired_state(_sched_load_rules(), now.tm_wday, block_min)
                 if time.time() < _sched_hold_until:
                     want = {"mode": "hold"}           # a timed hold asked for by voice
+                if _sched_limit_provisional and _limit_capacity_wh() is not None:
+                    log.info("Scheduler: battery capacity now known - re-applying the power limit")
+                    _sched_applied_sig = None
                 _sched_was_enabled = True
             elif _sched_was_enabled:
                 # Master just switched off: apply cleanup once, then hand off (want=None).
