@@ -229,6 +229,8 @@ AXLE_NO_CHARGE_WINDOW  = _axle_window("no_charge_window",  "16:00-19:00")
 # only as a SHA-256 hash.
 MCP_ENABLED    = _cfg.getboolean("mcp", "enabled", fallback=False)
 MCP_TOKEN_HASH = _cfg.get("mcp", "token_hash", fallback="").strip()
+# Control tools (quick actions, hold, schedule rule changes) - off by default.
+MCP_ALLOW_CONTROL = _cfg.getboolean("mcp", "allow_control", fallback=False)
 
 # ── Quick Actions (1-hour manual charge / discharge buttons) ─────────────────
 # Buttons shown on the home page when enabled; each runs for up to 1 hour then
@@ -5910,6 +5912,7 @@ def get_settings():
         "axle_last_result":   _axle_last_result,
         "mcp_enabled":        MCP_ENABLED,
         "mcp_configured":     bool(MCP_TOKEN_HASH),
+        "mcp_allow_control":  MCP_ALLOW_CONTROL,
         # API keys and tokens are intentionally never returned to the browser
     })
 
@@ -6224,6 +6227,13 @@ def save_settings():
             _log_event("info", f"AI assistant access {'enabled' if want else 'disabled'}")
         MCP_ENABLED = want
         _set("mcp", "enabled", "yes" if want else "no")
+    global MCP_ALLOW_CONTROL
+    if "mcp_allow_control" in data:
+        want = bool(data["mcp_allow_control"])
+        if want != MCP_ALLOW_CONTROL:
+            _log_event("info", f"AI assistant control {'allowed' if want else 'switched off'}")
+        MCP_ALLOW_CONTROL = want
+        _set("mcp", "allow_control", "yes" if want else "no")
 
     with open(_CONFIG_PATH, "w") as f:
         cfg.write(f)
@@ -9651,13 +9661,15 @@ _mcp_hits: list = []
 _mcp_hits_lock = threading.Lock()
 
 _MCP_INSTRUCTIONS = (
-    "ACBC GivEnergy Dashboard: a home solar and battery system. Read-only tools. "
+    "ACBC GivEnergy Dashboard: a home solar and battery system. "
     "Power is in watts (W), energy in kWh, money in pence (p) with the currency "
     "symbol given; costs include the standing charge where stated. Times are the "
     "home's local time (UK). Use the tools for every figure and don't estimate or "
     "total numbers yourself when a tool can give them: get_energy_history already "
     "sums any date range. 'home' is the house's consumption, 'plugin' is plug-in "
-    "solar (EcoFlow) that is not wired through the inverter."
+    "solar (EcoFlow) that is not wired through the inverter. If control tools are "
+    "listed, they change the real inverter: say what you are about to do and get the "
+    "user's go-ahead first, and check get_live_status and get_schedule beforehand."
 )
 
 
@@ -9741,6 +9753,8 @@ def _mcp_live_status(_args: dict) -> dict:
                       "baseline": SCHEDULER_BASELINE},
         "quick_charge_active": d.get("quick_charge_active", False),
         "quick_export_active": d.get("quick_discharge_active", False),
+        "hold_until": _mcp_local(_sched_hold_until) if now < _sched_hold_until else None,
+        "ai_control_allowed": MCP_ALLOW_CONTROL,
     }
     if ECOFLOW_ENABLED:
         out["plugin_solar_w"] = d.get("plugin_w")
@@ -9977,6 +9991,482 @@ def _mcp_event_log(args: dict) -> dict:
                         for r in rows]}
 
 
+# ·· Control tools (phase 2) ··················································
+# Listed, and callable, only while [mcp] allow_control is on. Each one goes
+# through the same code as the dashboard's own buttons (quick actions, the
+# scheduler's timed hold, the schedule table, the control panel) - there are no
+# raw register writes. Extra limits on top:
+#   - never charge during an Axle event or the Axle no-charge window, and never
+#     hold through an Axle event (it would stop the paid export);
+#   - export rules can't stop below the scheduler reserve;
+#   - while the scheduler is on, the reserve belongs to it, so set_reserve is
+#     refused (change a rule instead);
+#   - at most _MCP_CONTROL_MAX actions an hour;
+#   - every action, done or refused, goes in the event log as "AI: ...".
+
+_MCP_CONTROL_MAX = 10               # control actions per rolling hour
+_mcp_control_hits: list = []
+_MCP_HOLD_MAX_H = 24
+
+
+def _mcp_control_rate_ok(now: float = None) -> bool:
+    now = time.time() if now is None else now
+    with _mcp_hits_lock:
+        while _mcp_control_hits and _mcp_control_hits[0] < now - 3600:
+            _mcp_control_hits.pop(0)
+        if len(_mcp_control_hits) >= _MCP_CONTROL_MAX:
+            return False
+        _mcp_control_hits.append(now)
+        return True
+
+
+def _mcp_axle_block(what: str, until: float = None) -> "str | None":
+    """Why `what` would clash with an Axle event (now, or before `until`)."""
+    if not AXLE_ENABLED or not _axle_event or _axle_event.get("opted_out"):
+        return None
+    ev, now = _axle_event, time.time()
+    if ev["start"] <= now < ev["end"]:
+        return f"An Axle grid event is running until {_mcp_local(ev['end'])}, so I won't {what} now."
+    if until is not None and now < ev["start"] < until:
+        return (f"An Axle grid event starts at {_mcp_local(ev['start'])}, so I won't {what} "
+                "past then - the battery needs to export during the event.")
+    return None
+
+
+def _mcp_in_no_charge_window(now: float = None) -> bool:
+    if not AXLE_ENABLED:
+        return False
+    t = _alexa_now(now)
+    m = t.hour * 60 + t.minute
+    s, e = (int(x[:2]) * 60 + int(x[3:]) for x in AXLE_NO_CHARGE_WINDOW)
+    return (s <= m < e) if s < e else (m >= s or m < e)
+
+
+def _mcp_done(msg: str) -> dict:
+    _log_event("info", f"AI: {msg}")
+    return {"done": True, "message": msg}
+
+
+def _mcp_refuse(msg: str):
+    _log_event("info", f"AI request refused: {msg}")
+    raise _McpToolError(msg)
+
+
+def _mcp_quick(action: str, args: dict) -> dict:
+    name = "charge" if action == "charge" else "export"
+    start = str(args.get("action") or "start").lower()
+    if start not in ("start", "cancel"):
+        raise _McpToolError("action must be start or cancel")
+    if not QUICK_ACTIONS_ENABLED:
+        _mcp_refuse("Quick actions are switched off in the dashboard settings.")
+    if start == "start" and action == "charge":
+        blocked = _mcp_axle_block("charge from the grid")
+        if blocked:
+            _mcp_refuse(blocked)
+        if _mcp_in_no_charge_window():
+            _mcp_refuse("It's inside the no-charge window ("
+                        + "-".join(AXLE_NO_CHARGE_WINDOW) + "), so I won't charge from the grid now.")
+    res = _quick_action_apply(action, start == "start")
+    if not res.get("ok"):
+        raise _McpToolError(f"Quick {name} failed: {res.get('error', 'unknown error')}")
+    if start == "cancel":
+        return _mcp_done(f"quick {name} cancelled")
+    end = _quick_charge_until if action == "charge" else _quick_discharge_until
+    extra = (f" up to {QUICK_CHARGE_TARGET_SOC}%" if action == "charge"
+             else f" down to {max(4, SCHEDULER_BASELINE_SOC_RESERVE)}%")
+    return _mcp_done(f"quick {name} started{extra}, until {_mcp_local(end)}")
+
+
+def _mcp_quick_charge(args: dict) -> dict:
+    return _mcp_quick("charge", args)
+
+
+def _mcp_quick_export(args: dict) -> dict:
+    return _mcp_quick("discharge", args)
+
+
+def _mcp_hold(args: dict) -> dict:
+    """Stop the battery discharging until a time, through the scheduler."""
+    global _sched_hold_until
+    until_s = str(args.get("until") or "").strip().lower()
+    if until_s == "cancel":
+        if time.time() >= _sched_hold_until:
+            return {"done": False, "message": "There was no hold to cancel."}
+        _sched_hold_until = 0.0
+        return _mcp_done("hold cancelled, the schedule is back in charge")
+    if not SCHEDULER_ENABLED:
+        _mcp_refuse("The hold works through the scheduler, which is switched off.")
+    now = _alexa_now()
+    at = _alexa_until(until_s, now) if re.fullmatch(r"\d{1,2}:\d{2}", until_s) else None
+    if not at:
+        raise _McpToolError("until must be a time like 16:00, or 'cancel'")
+    until = time.time() + (at - now).total_seconds()
+    if until - time.time() > _MCP_HOLD_MAX_H * 3600:
+        raise _McpToolError(f"A hold can last at most {_MCP_HOLD_MAX_H} hours.")
+    blocked = _mcp_axle_block("hold the battery", until)
+    if blocked:
+        _mcp_refuse(blocked)
+    _sched_hold_until = until
+    return _mcp_done(f"holding the battery (no discharge) until {_mcp_local(until)}, "
+                     "then the schedule takes over again")
+
+
+def _mcp_rule(rule_id) -> dict:
+    try:
+        rid = int(rule_id)
+    except (TypeError, ValueError):
+        raise _McpToolError("rule_id must be a number from get_schedule")
+    with _db() as conn:
+        r = conn.execute("SELECT * FROM schedules WHERE id=?", (rid,)).fetchone()
+    if not r:
+        raise _McpToolError(f"There is no schedule rule {rid}. Use get_schedule to see the rules.")
+    return _rule_row(r)
+
+
+def _mcp_rule_text(r: dict) -> str:
+    s = f"rule {r['id']} ({r['action']} {r['start']}-{r['end']}"
+    return s + (f" to {r['target_soc']}%)" if r["target_soc"] is not None else ")")
+
+
+def _mcp_set_rule_enabled(args: dict) -> dict:
+    r = _mcp_rule(args.get("rule_id"))
+    if not isinstance(args.get("enabled"), bool):
+        raise _McpToolError("enabled must be true or false")
+    on = args["enabled"]
+    if r["enabled"] == on:
+        return {"done": False, "message": f"{_mcp_rule_text(r)} is already {'on' if on else 'off'}."}
+    _mcp_save_undo("set_rule_enabled")
+    with _db() as conn:
+        conn.execute("UPDATE schedules SET enabled=? WHERE id=?", (int(on), r["id"]))
+        conn.commit()
+    return _mcp_done(f"{_mcp_rule_text(r)} switched {'on' if on else 'off'}")
+
+
+def _mcp_set_rule_target(args: dict) -> dict:
+    r = _mcp_rule(args.get("rule_id"))
+    if r["action"] not in ("charge", "export"):
+        raise _McpToolError("Only charge and export rules have a target %.")
+    try:
+        pct = int(args.get("target_soc"))
+    except (TypeError, ValueError):
+        raise _McpToolError("target_soc must be a whole number")
+    floor = max(4, SCHEDULER_BASELINE_SOC_RESERVE) if r["action"] == "export" else 4
+    if not floor <= pct <= 100:
+        _mcp_refuse(f"The target for {_mcp_rule_text(r)} must be between {floor} and 100%"
+                    + (" (exports never go below the scheduler reserve)." if floor > 4 else "."))
+    if r["predictive"]:
+        _mcp_refuse(f"{_mcp_rule_text(r)} sets its own target from the solar forecast.")
+    if r["target_soc"] == pct:
+        return {"done": False, "message": f"{_mcp_rule_text(r)} is already {pct}%."}
+    old = _mcp_rule_text(r)
+    _mcp_save_undo("set_rule_target")
+    with _db() as conn:
+        conn.execute("UPDATE schedules SET target_soc=? WHERE id=?", (pct, r["id"]))
+        conn.commit()
+    return _mcp_done(f"{old} target changed to {pct}%")
+
+
+def _mcp_set_reserve(args: dict) -> dict:
+    if SCHEDULER_ENABLED:
+        _mcp_refuse("The scheduler is on and sets the reserve itself. Change a schedule "
+                    "rule instead, or turn the scheduler off in the dashboard.")
+    try:
+        pct = int(args.get("percent"))
+    except (TypeError, ValueError):
+        raise _McpToolError("percent must be a whole number")
+    if not 4 <= pct <= 100:
+        raise _McpToolError("The reserve must be between 4 and 100%.")
+    res = _execute_control("set_soc_reserve", {"value": pct})
+    if not res.get("ok"):
+        raise _McpToolError(f"Setting the reserve failed: {res.get('message', 'unknown error')}")
+    return _mcp_done(f"battery reserve set to {pct}%")
+
+
+_START_CANCEL = {"action": {"type": "string", "enum": ["start", "cancel"],
+                            "description": "default start"}}
+_MCP_CONTROL_TOOLS = {
+    "quick_charge": (_mcp_quick_charge, "Quick charge",
+        "Charge the battery from the grid for one hour (up to the quick-charge target set "
+        "in the dashboard), or cancel a running quick charge. Refused during an Axle event "
+        "or the no-charge window.", _START_CANCEL, []),
+    "quick_export": (_mcp_quick_export, "Quick export",
+        "Export the battery to the grid at full power for one hour, stopping at the "
+        "scheduler reserve, or cancel a running quick export.", _START_CANCEL, []),
+    "hold_battery": (_mcp_hold, "Hold the battery",
+        "Stop the battery discharging until a time today or tomorrow (solar can still "
+        "charge it); the house runs from the grid meanwhile. Needs the scheduler on. "
+        "until='cancel' ends a hold early.",
+        {"until": {"type": "string", "description": "HH:MM, or cancel"}}, ["until"]),
+    "set_rule_enabled": (_mcp_set_rule_enabled, "Switch a schedule rule on or off",
+        "Turn one schedule rule on or off. Get rule ids from get_schedule.",
+        {"rule_id": {"type": "integer"}, "enabled": {"type": "boolean"}},
+        ["rule_id", "enabled"]),
+    "set_rule_target": (_mcp_set_rule_target, "Change a rule's target",
+        "Change the target battery % of a charge rule (charge up to) or an export rule "
+        "(export down to; never below the scheduler reserve).",
+        {"rule_id": {"type": "integer"}, "target_soc": {"type": "integer"}},
+        ["rule_id", "target_soc"]),
+    "set_reserve": (_mcp_set_reserve, "Set the battery reserve",
+        "Set the battery reserve %. Only when the scheduler is off - otherwise change "
+        "a schedule rule.", {"percent": {"type": "integer"}}, ["percent"]),
+}
+
+
+# ·· Schedule programming tools ·················································
+# So people can work out a schedule with their AI and then have it programmed.
+# Every rule goes through _validate_rule (the schedule page's own checks) plus
+# the AI limits below. Before each AI change the whole schedule (rules and
+# settings) is saved, so undo_schedule_change can put it back exactly.
+
+_MCP_MAX_RULES = 20
+_MCP_DAY_NAMES = {n.lower(): i for i, n in enumerate(_MCP_DAYS)}
+_MCP_UNDO_PATH = _DATA_DIR / "ai_schedule_undo.json"
+
+
+def _mcp_days_mask(days) -> int:
+    if days is None or (isinstance(days, str) and days.strip().lower() in ("", "every day", "all")):
+        return 127
+    if isinstance(days, str):
+        days = [d for d in re.split(r"[\s,]+", days) if d]
+    mask = 0
+    for d in days:
+        k = str(d).strip().lower()[:3]
+        if k not in _MCP_DAY_NAMES:
+            raise _McpToolError(f"Unknown day '{d}' - use Mon, Tue, Wed, Thu, Fri, Sat, Sun")
+        mask |= 1 << _MCP_DAY_NAMES[k]
+    if not mask:
+        raise _McpToolError("days must name at least one day")
+    return mask
+
+
+def _mcp_window_blocks(start: str, end: str) -> set:
+    s, e = _hhmm_to_min(start), _hhmm_to_min(end)
+    return {m for m in range(0, 1440, 30) if _block_contains(start, end, m)} if s != e else set()
+
+
+def _mcp_clean_rule(spec: dict) -> dict:
+    """An AI-supplied rule, checked and in the schedule table's own form."""
+    if not isinstance(spec, dict):
+        raise _McpToolError("Each rule must be an object")
+    data = {"action": spec.get("action"), "start": spec.get("start"), "end": spec.get("end"),
+            "days_mask": _mcp_days_mask(spec.get("days")),
+            "predictive": bool(spec.get("predictive", False))}
+    if spec.get("target_soc") is not None:
+        data["target_soc"] = spec["target_soc"]
+    elif str(spec.get("action")).lower() in ("charge", "export"):
+        raise _McpToolError(f"A {spec.get('action')} rule needs target_soc")
+    try:
+        pct = int(spec.get("power_pct", 100))
+    except (TypeError, ValueError):
+        raise _McpToolError("power_pct must be a whole number, 1-100")
+    if not 1 <= pct <= 100:
+        raise _McpToolError("power_pct must be between 1 and 100")
+    data["power_pct"] = max(1, round(pct / 2))          # stored 0-50 = 0-100%
+    try:
+        clean = _validate_rule(data)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise _McpToolError(str(exc))
+    clean["enabled"] = bool(spec.get("enabled", True))
+    label = f"{clean['action']} {clean['start']}-{clean['end']}"
+    if clean["action"] == "export":
+        floor = max(4, SCHEDULER_BASELINE_SOC_RESERVE)
+        if clean["target_soc"] < floor:
+            _mcp_refuse(f"{label}: exports can't go below the scheduler reserve ({floor}%).")
+    if clean["action"] == "charge" and AXLE_ENABLED:
+        clash = _mcp_window_blocks(clean["start"], clean["end"]) & \
+            _mcp_window_blocks(*AXLE_NO_CHARGE_WINDOW)
+        if clash:
+            _mcp_refuse(f"{label}: overlaps the no-charge window "
+                        f"({'-'.join(AXLE_NO_CHARGE_WINDOW)}), so it can't charge then.")
+    return clean
+
+
+def _mcp_rule_from_row(r: dict) -> dict:
+    """A stored rule as create_rule/update_rule input."""
+    return {"action": r["action"], "start": r["start"], "end": r["end"],
+            "days": [n for i, n in enumerate(_MCP_DAYS) if r["days_mask"] & (1 << i)],
+            "target_soc": r["target_soc"], "power_pct": max(1, r["power_pct"] * 2),
+            "predictive": r["predictive"], "enabled": r["enabled"]}
+
+
+def _mcp_all_rules() -> list:
+    with _db() as conn:
+        return [_rule_row(r) for r in conn.execute("SELECT * FROM schedules ORDER BY start_hhmm, id")]
+
+
+def _mcp_insert(conn, c: dict) -> int:
+    cur = conn.execute(
+        "INSERT INTO schedules (enabled, action, start_hhmm, end_hhmm, days_mask, target_soc, "
+        "power_pct, predictive, created) VALUES (?,?,?,?,?,?,?,?,?)",
+        (int(c["enabled"]), c["action"], c["start"], c["end"], c["days_mask"],
+         c["target_soc"], c["power_pct"], int(c["predictive"]), int(time.time())))
+    return cur.lastrowid
+
+
+def _mcp_save_undo(what: str) -> None:
+    """Keep the schedule as it is now, so the AI change about to happen can be undone."""
+    snap = {"saved": time.time(), "before": what, "rules": _mcp_all_rules(),
+            "settings": {"master_enabled": SCHEDULER_ENABLED, "baseline": SCHEDULER_BASELINE,
+                         "baseline_soc_reserve": SCHEDULER_BASELINE_SOC_RESERVE}}
+    _MCP_UNDO_PATH.write_text(json.dumps(snap), encoding="utf-8")
+
+
+def _mcp_create_rule(args: dict) -> dict:
+    clean = _mcp_clean_rule(args)
+    if len(_mcp_all_rules()) >= _MCP_MAX_RULES:
+        _mcp_refuse(f"The schedule already has {_MCP_MAX_RULES} rules.")
+    _mcp_save_undo("create_rule")
+    with _db() as conn:
+        rid = _mcp_insert(conn, clean)
+        conn.commit()
+    return _mcp_done(f"added {_mcp_rule_text(dict(clean, id=rid))}") | {"rule_id": rid}
+
+
+def _mcp_update_rule(args: dict) -> dict:
+    old = _mcp_rule(args.get("rule_id"))
+    spec = _mcp_rule_from_row(old)
+    for k in ("action", "start", "end", "days", "target_soc", "power_pct", "predictive", "enabled"):
+        if k in args:
+            spec[k] = args[k]
+    if spec["action"] == "hold":
+        spec["target_soc"] = None
+    clean = _mcp_clean_rule(spec)
+    _mcp_save_undo("update_rule")
+    with _db() as conn:
+        conn.execute(
+            "UPDATE schedules SET enabled=?, action=?, start_hhmm=?, end_hhmm=?, days_mask=?, "
+            "target_soc=?, power_pct=?, predictive=? WHERE id=?",
+            (int(clean["enabled"]), clean["action"], clean["start"], clean["end"],
+             clean["days_mask"], clean["target_soc"], clean["power_pct"],
+             int(clean["predictive"]), old["id"]))
+        conn.commit()
+    return _mcp_done(f"{_mcp_rule_text(old)} changed to {_mcp_rule_text(dict(clean, id=old['id']))}")
+
+
+def _mcp_delete_rule(args: dict) -> dict:
+    r = _mcp_rule(args.get("rule_id"))
+    _mcp_save_undo("delete_rule")
+    with _db() as conn:
+        conn.execute("DELETE FROM schedules WHERE id=?", (r["id"],))
+        conn.commit()
+    return _mcp_done(f"deleted {_mcp_rule_text(r)}")
+
+
+def _mcp_replace_schedule(args: dict) -> dict:
+    specs = args.get("rules")
+    if not isinstance(specs, list):
+        raise _McpToolError("rules must be a list of rules")
+    if len(specs) > _MCP_MAX_RULES:
+        raise _McpToolError(f"At most {_MCP_MAX_RULES} rules")
+    cleans = []
+    for i, spec in enumerate(specs, 1):
+        try:
+            cleans.append(_mcp_clean_rule(spec))
+        except _McpToolError as exc:
+            raise _McpToolError(f"Rule {i}: {exc}") from None
+    _mcp_save_undo("replace_schedule")
+    with _db() as conn:                      # one transaction: never half a schedule
+        conn.execute("DELETE FROM schedules")
+        ids = [_mcp_insert(conn, c) for c in cleans]
+        conn.commit()
+    summary = "; ".join(_mcp_rule_text(dict(c, id=i)) for c, i in zip(cleans, ids)) or "no rules"
+    return _mcp_done(f"schedule replaced with {len(cleans)} rule(s): {summary}") | {"rule_ids": ids}
+
+
+def _mcp_schedule_settings(args: dict) -> dict:
+    change = {}
+    if "enabled" in args:
+        if not isinstance(args["enabled"], bool):
+            raise _McpToolError("enabled must be true or false")
+        change["master_enabled"] = args["enabled"]
+    if "baseline" in args:
+        b = str(args["baseline"]).lower()
+        if b not in _SCHED_BASELINES:
+            raise _McpToolError(f"baseline must be one of {', '.join(_SCHED_BASELINES)}")
+        change["baseline"] = b
+    if "baseline_reserve" in args:
+        try:
+            pct = int(args["baseline_reserve"])
+        except (TypeError, ValueError):
+            raise _McpToolError("baseline_reserve must be a whole number")
+        if not 4 <= pct <= 100:
+            raise _McpToolError("baseline_reserve must be between 4 and 100")
+        low = [r for r in _mcp_all_rules() if r["action"] == "export" and r["enabled"]
+               and (r["target_soc"] or 4) < pct]
+        if low:
+            _mcp_refuse(f"{_mcp_rule_text(low[0])} exports below {pct}%. Raise its target first.")
+        change["baseline_soc_reserve"] = pct
+    if not change:
+        raise _McpToolError("Give at least one of enabled, baseline, baseline_reserve")
+    _mcp_save_undo("set_schedule_settings")
+    _sched_set_config(change)
+    return _mcp_done(f"schedule settings: scheduler {'on' if SCHEDULER_ENABLED else 'off'}, "
+                     f"outside rules {SCHEDULER_BASELINE}, reserve {SCHEDULER_BASELINE_SOC_RESERVE}%")
+
+
+def _mcp_undo(_args: dict) -> dict:
+    try:
+        snap = json.loads(_MCP_UNDO_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"done": False, "message": "There is no AI schedule change to undo."}
+    with _db() as conn:
+        conn.execute("DELETE FROM schedules")
+        for r in snap["rules"]:
+            conn.execute(
+                "INSERT INTO schedules (id, enabled, action, start_hhmm, end_hhmm, days_mask, "
+                "target_soc, power_pct, predictive, created) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (r["id"], int(r["enabled"]), r["action"], r["start"], r["end"], r["days_mask"],
+                 r["target_soc"], r["power_pct"], int(r["predictive"]), int(time.time())))
+        conn.commit()
+    _sched_set_config(snap["settings"])
+    _MCP_UNDO_PATH.unlink(missing_ok=True)
+    return _mcp_done(f"undid the last AI schedule change ({snap['before']} at "
+                     f"{_mcp_local(snap['saved'])}); {len(snap['rules'])} rule(s) restored")
+
+
+_RULE_PROPS = {
+    "action": {"type": "string", "enum": ["charge", "hold", "export"],
+               "description": "charge = fill from the grid up to target_soc; export = send the "
+                              "battery to the grid down to target_soc; hold = no discharge"},
+    "start": {"type": "string", "description": "HH:MM, on the half hour"},
+    "end": {"type": "string", "description": "HH:MM, on the half hour; before start = past midnight"},
+    "days": {"type": "array", "items": {"type": "string", "enum": list(_MCP_DAYS)},
+             "description": "default every day"},
+    "target_soc": {"type": "integer", "description": "battery % (charge and export rules)"},
+    "power_pct": {"type": "integer", "description": "1-100% of the inverter's maximum, default 100"},
+    "predictive": {"type": "boolean",
+                   "description": "charge rules only: set the target from the solar forecast"},
+    "enabled": {"type": "boolean", "description": "default true"},
+}
+_RULE_RULES = (" Rules may overlap: export beats charge, charge beats hold; outside every "
+               "rule the baseline mode runs. Export rules can't go below the scheduler reserve.")
+_MCP_CONTROL_TOOLS.update({
+    "create_rule": (_mcp_create_rule, "Add a schedule rule",
+        "Add one rule to the battery schedule." + _RULE_RULES,
+        _RULE_PROPS, ["action", "start", "end"]),
+    "update_rule": (_mcp_update_rule, "Change a schedule rule",
+        "Change any fields of one rule; fields left out keep their value." + _RULE_RULES,
+        {"rule_id": {"type": "integer"}, **_RULE_PROPS}, ["rule_id"]),
+    "delete_rule": (_mcp_delete_rule, "Delete a schedule rule",
+        "Delete one schedule rule.", {"rule_id": {"type": "integer"}}, ["rule_id"]),
+    "replace_schedule": (_mcp_replace_schedule, "Program a whole schedule",
+        "Replace every schedule rule with this list in one go - use it to program a schedule "
+        "worked out with the user. All rules are checked first; if any is wrong nothing "
+        "changes. undo_schedule_change puts the old one back." + _RULE_RULES,
+        {"rules": {"type": "array", "items": {"type": "object", "properties": _RULE_PROPS,
+                                              "required": ["action", "start", "end"]}}},
+        ["rules"]),
+    "set_schedule_settings": (_mcp_schedule_settings, "Scheduler settings",
+        "Turn the scheduler on or off, choose the baseline mode used outside rules "
+        "(eco or storage), or set the scheduler reserve %.",
+        {"enabled": {"type": "boolean"}, "baseline": {"type": "string", "enum": list(_SCHED_BASELINES)},
+         "baseline_reserve": {"type": "integer", "description": "4-100"}}, []),
+    "undo_schedule_change": (_mcp_undo, "Undo the last AI schedule change",
+        "Put the schedule (rules and settings) back as it was before the last change made "
+        "through these tools.", {}, []),
+})
+
+
 _DATE = {"type": "string", "description": "YYYY-MM-DD"}
 _MCP_TOOLS = {
     "get_live_status": (_mcp_live_status, "Live status",
@@ -10015,21 +10505,30 @@ _MCP_TOOLS = {
 
 
 def _mcp_tool_list() -> list:
+    tools = [(n, t, True) for n, t in _MCP_TOOLS.items()]
+    if MCP_ALLOW_CONTROL:
+        tools += [(n, t, False) for n, t in _MCP_CONTROL_TOOLS.items()]
     return [{"name": name, "title": title, "description": desc,
              "inputSchema": {"type": "object", "properties": props, "required": req,
                              "additionalProperties": False},
-             "annotations": {"title": title, "readOnlyHint": True, "openWorldHint": False}}
-            for name, (_fn, title, desc, props, req) in _MCP_TOOLS.items()]
+             "annotations": {"title": title, "readOnlyHint": ro, "destructiveHint": False,
+                             "openWorldHint": False}}
+            for name, (_fn, title, desc, props, req), ro in tools]
 
 
 def _mcp_call(params: dict) -> dict:
     name = params.get("name")
     args = params.get("arguments") or {}
-    if name not in _MCP_TOOLS or not isinstance(args, dict):
+    control = name in _MCP_CONTROL_TOOLS and MCP_ALLOW_CONTROL
+    if not (name in _MCP_TOOLS or control) or not isinstance(args, dict):
         raise _McpRpcError(-32602, f"Unknown tool: {name}")
+    fn = (_MCP_CONTROL_TOOLS if control else _MCP_TOOLS)[name][0]
     t0 = time.time()
     try:
-        result = _MCP_TOOLS[name][0](args)
+        if control and not _mcp_control_rate_ok():
+            raise _McpToolError(f"That's {_MCP_CONTROL_MAX} control actions in the last hour - "
+                                "wait a while before changing anything else.")
+        result = fn(args)
         text, err = json.dumps(result, default=str, separators=(",", ":"),
                                ensure_ascii=False), False
     except _McpToolError as exc:

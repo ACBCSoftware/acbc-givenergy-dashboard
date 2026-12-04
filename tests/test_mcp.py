@@ -18,7 +18,11 @@ import dashboard_server as ds  # noqa: E402
 _PATCHED = ("_CONFIG_PATH", "_authorised", "DB_PATH", "MCP_ENABLED", "MCP_TOKEN_HASH",
             "_ensure_daily_totals", "TARIFF_SOURCE", "TARIFF_TOU", "TARIFF_IMPORT_P",
             "TARIFF_EXPORT_P", "TARIFF_STANDING_P", "ECOFLOW_ENABLED", "AXLE_ENABLED",
-            "_cached")
+            "_cached", "MCP_ALLOW_CONTROL", "QUICK_ACTIONS_ENABLED", "_quick_action_apply",
+            "SCHEDULER_ENABLED", "SCHEDULER_BASELINE_SOC_RESERVE", "_sched_hold_until",
+            "_execute_control", "_axle_event", "AXLE_NO_CHARGE_WINDOW",
+            "_quick_charge_until", "_quick_discharge_until", "_MCP_UNDO_PATH",
+            "SCHEDULER_BASELINE")
 TOKEN = "acbc_test-token"
 
 
@@ -38,6 +42,12 @@ def mcp(tmp_path):
     ds.ECOFLOW_ENABLED = ds.AXLE_ENABLED = False
     ds._cached = {}
     ds._mcp_hits.clear()
+    ds._mcp_control_hits.clear()
+    ds.MCP_ALLOW_CONTROL = False
+    ds._sched_hold_until = 0.0
+    ds._axle_event = None
+    ds._MCP_UNDO_PATH = tmp_path / "ai_schedule_undo.json"
+    ds.SCHEDULER_BASELINE = "eco"
     yield ds.app.test_client(), cfgp
     for k, v in saved.items():
         setattr(ds, k, v)
@@ -326,3 +336,331 @@ def test_token_endpoint_needs_admin(mcp):
     c, _ = mcp
     ds._authorised = lambda: False
     assert c.post("/api/mcp/token", json={}).status_code == 401
+
+
+# ── control tools (phase 2) ───────────────────────────────────────────────────
+
+CONTROL = {"quick_charge", "quick_export", "hold_battery", "set_rule_enabled",
+           "set_rule_target", "set_reserve"}
+
+
+@pytest.fixture
+def ctl(mcp):
+    c, cfgp = mcp
+    calls = []
+
+    def fake_quick(action, start):
+        calls.append(("quick", action, start))
+        if start:
+            setattr(ds, "_quick_charge_until" if action == "charge" else "_quick_discharge_until",
+                    time.time() + 3600)
+        return {"ok": True}
+
+    def fake_control(cmd, params):
+        calls.append((cmd, params))
+        return {"ok": True}
+
+    ds.MCP_ALLOW_CONTROL = True
+    ds.QUICK_ACTIONS_ENABLED = True
+    ds.SCHEDULER_ENABLED = True
+    ds.SCHEDULER_BASELINE_SOC_RESERVE = 40
+    ds.AXLE_ENABLED = False
+    ds._quick_action_apply = fake_quick
+    ds._execute_control = fake_control
+    return c, calls
+
+
+def events():
+    with ds._db() as conn:
+        return [r[0] for r in conn.execute("SELECT message FROM event_log ORDER BY id")]
+
+
+def add_rule(action, start, end, target, predictive=0):
+    with ds._db() as conn:
+        cur = conn.execute("INSERT INTO schedules (enabled, action, start_hhmm, end_hhmm, "
+                           "days_mask, target_soc, power_pct, predictive, created) "
+                           "VALUES (1,?,?,?,127,?,50,?,0)", (action, start, end, target, predictive))
+        conn.commit()
+        return cur.lastrowid
+
+
+def axle_event(start_in_s, end_in_s):
+    now = time.time()
+    ds.AXLE_ENABLED = True
+    ds._axle_event = {"start": now + start_in_s, "end": now + end_in_s, "type": "export",
+                      "opted_out": False, "updated_at": None}
+
+
+def test_control_tools_hidden_and_refused_when_off(mcp):
+    c, _ = mcp
+    names = {t["name"] for t in rpc(c, "tools/list").get_json()["result"]["tools"]}
+    assert not names & CONTROL
+    r = rpc(c, "tools/call", {"name": "quick_charge", "arguments": {}}).get_json()
+    assert r["error"]["code"] == -32602
+
+
+def test_control_tools_listed_when_allowed(ctl):
+    c, _ = ctl
+    tools = {t["name"]: t for t in rpc(c, "tools/list").get_json()["result"]["tools"]}
+    assert CONTROL <= set(tools)
+    assert tools["quick_charge"]["annotations"]["readOnlyHint"] is False
+    assert tools["get_schedule"]["annotations"]["readOnlyHint"] is True
+
+
+def test_quick_charge_start_and_cancel(ctl):
+    c, calls = ctl
+    err, d = call(c, "quick_charge")
+    assert not err and d["done"] and calls[-1] == ("quick", "charge", True)
+    err, d = call(c, "quick_charge", {"action": "cancel"})
+    assert not err and calls[-1] == ("quick", "charge", False)
+    assert events()[0].startswith("AI: quick charge started")
+    assert events()[1] == "AI: quick charge cancelled"
+
+
+def test_quick_export_says_where_it_stops(ctl):
+    c, calls = ctl
+    _, d = call(c, "quick_export")
+    assert calls[-1] == ("quick", "discharge", True) and "down to 40%" in d["message"]
+
+
+def test_quick_actions_off_refused(ctl):
+    c, calls = ctl
+    ds.QUICK_ACTIONS_ENABLED = False
+    err, msg = call(c, "quick_charge")
+    assert err and "switched off" in msg and not calls
+    assert events()[0].startswith("AI request refused")
+
+
+def test_no_charging_during_axle_event(ctl):
+    c, calls = ctl
+    axle_event(-600, 1800)
+    err, msg = call(c, "quick_charge")
+    assert err and "Axle" in msg and not calls
+
+
+def test_no_charging_in_no_charge_window(ctl):
+    c, calls = ctl
+    ds.AXLE_ENABLED = True
+    t = ds._alexa_now()
+    a, b = t - timedelta(minutes=30), t + timedelta(minutes=30)
+    ds.AXLE_NO_CHARGE_WINDOW = (a.strftime("%H:%M"), b.strftime("%H:%M"))
+    err, msg = call(c, "quick_charge")
+    assert err and "no-charge window" in msg and not calls
+    assert not call(c, "quick_export")[0]                # exporting is still fine
+
+
+def test_hold_until_and_cancel(ctl):
+    c, _ = ctl
+    target = (ds._alexa_now() + timedelta(hours=2)).strftime("%H:%M")
+    err, d = call(c, "hold_battery", {"until": target})
+    assert not err and 6600 < ds._sched_hold_until - time.time() <= 7200
+    err, d = call(c, "hold_battery", {"until": "cancel"})
+    assert not err and ds._sched_hold_until == 0.0
+    _, d = call(c, "hold_battery", {"until": "cancel"})
+    assert d["done"] is False
+
+
+def test_hold_needs_scheduler_and_a_time(ctl):
+    c, _ = ctl
+    assert call(c, "hold_battery", {"until": "teatime"})[0]
+    ds.SCHEDULER_ENABLED = False
+    err, msg = call(c, "hold_battery", {"until": "16:00"})
+    assert err and "scheduler" in msg and ds._sched_hold_until == 0.0
+
+
+def test_hold_refused_through_an_axle_event(ctl):
+    c, _ = ctl
+    axle_event(3600, 7200)                               # starts in an hour
+    target = (ds._alexa_now() + timedelta(hours=3)).strftime("%H:%M")
+    err, msg = call(c, "hold_battery", {"until": target})
+    assert err and "Axle" in msg and ds._sched_hold_until == 0.0
+    short = (ds._alexa_now() + timedelta(minutes=40)).strftime("%H:%M")
+    assert not call(c, "hold_battery", {"until": short})[0]   # ends before it: fine
+
+
+def test_rule_enable_and_target(ctl):
+    c, _ = ctl
+    rid = add_rule("charge", "02:00", "05:00", 95)
+    err, d = call(c, "set_rule_enabled", {"rule_id": rid, "enabled": False})
+    assert not err and d["done"]
+    _, d = call(c, "set_rule_enabled", {"rule_id": rid, "enabled": False})
+    assert d["done"] is False
+    err, d = call(c, "set_rule_target", {"rule_id": rid, "target_soc": 80})
+    assert not err
+    with ds._db() as conn:
+        r = conn.execute("SELECT enabled, target_soc FROM schedules WHERE id=?", (rid,)).fetchone()
+    assert (r[0], r[1]) == (0, 80)
+    assert "AI: rule" in events()[-1] and "target changed to 80%" in events()[-1]
+
+
+def test_export_target_never_below_reserve(ctl):
+    c, _ = ctl
+    rid = add_rule("export", "16:00", "19:00", 40)
+    err, msg = call(c, "set_rule_target", {"rule_id": rid, "target_soc": 20})
+    assert err and "between 40 and 100" in msg
+    assert not call(c, "set_rule_target", {"rule_id": rid, "target_soc": 50})[0]
+
+
+def test_rule_target_guards(ctl):
+    c, _ = ctl
+    hold = add_rule("hold", "05:00", "16:00", None)
+    pred = add_rule("charge", "02:00", "05:00", 90, predictive=1)
+    assert call(c, "set_rule_target", {"rule_id": hold, "target_soc": 50})[0]
+    assert call(c, "set_rule_target", {"rule_id": pred, "target_soc": 50})[0]
+    assert call(c, "set_rule_target", {"rule_id": 999, "target_soc": 50})[0]
+    assert call(c, "set_rule_enabled", {"rule_id": hold, "enabled": "no"})[0]
+
+
+def test_reserve_only_when_scheduler_off(ctl):
+    c, calls = ctl
+    err, msg = call(c, "set_reserve", {"percent": 30})
+    assert err and "scheduler" in msg and not calls
+    ds.SCHEDULER_ENABLED = False
+    assert call(c, "set_reserve", {"percent": 2})[0]
+    err, d = call(c, "set_reserve", {"percent": 30})
+    assert not err and calls[-1] == ("set_soc_reserve", {"value": 30})
+
+
+def test_control_rate_limit(ctl):
+    c, calls = ctl
+    for _ in range(ds._MCP_CONTROL_MAX):
+        assert not call(c, "quick_export", {"action": "cancel"})[0]
+    err, msg = call(c, "quick_export", {"action": "cancel"})
+    assert err and "control actions" in msg
+    assert not call(c, "get_schedule")[0]               # reading is not limited
+
+
+def test_settings_allow_control(ctl):
+    c, _ = ctl
+    cfgp = ds._CONFIG_PATH
+    assert c.post("/api/settings", json={"mcp_allow_control": False}).get_json()["ok"]
+    assert not ds.MCP_ALLOW_CONTROL
+    cfg = configparser.ConfigParser()
+    cfg.read(cfgp)
+    assert cfg.get("mcp", "allow_control") == "no"
+    assert c.get("/api/settings").get_json()["mcp_allow_control"] is False
+
+
+def test_live_status_shows_hold(ctl):
+    c, _ = ctl
+    ds._cached = {"ok": True, "ts": time.time(), "soc": 80}
+    ds._sched_hold_until = time.time() + 600
+    _, d = call(c, "get_live_status")
+    assert d["hold_until"] and d["ai_control_allowed"] is True
+
+
+# ── schedule programming ──────────────────────────────────────────────────────
+
+def rules():
+    return [(r["action"], r["start"], r["end"], r["days_mask"], r["target_soc"], r["power_pct"],
+             r["enabled"]) for r in ds._mcp_all_rules()]
+
+
+FLUX = [{"action": "charge", "start": "02:00", "end": "05:00", "target_soc": 95},
+        {"action": "hold", "start": "05:00", "end": "16:00", "days": ["Mon", "Tue", "Wed", "Thu", "Fri"]},
+        {"action": "export", "start": "16:00", "end": "19:00", "target_soc": 40, "power_pct": 50}]
+
+
+def test_schedule_tools_listed(ctl):
+    c, _ = ctl
+    names = {t["name"] for t in rpc(c, "tools/list").get_json()["result"]["tools"]}
+    assert {"create_rule", "update_rule", "delete_rule", "replace_schedule",
+            "set_schedule_settings", "undo_schedule_change"} <= names
+
+
+def test_replace_schedule_and_undo(ctl):
+    c, _ = ctl
+    add_rule("charge", "00:00", "04:00", 80)
+    before = rules()
+    err, d = call(c, "replace_schedule", {"rules": FLUX})
+    assert not err and len(d["rule_ids"]) == 3
+    assert rules() == [("charge", "02:00", "05:00", 127, 95, 50, True),
+                       ("hold", "05:00", "16:00", 31, None, 50, True),
+                       ("export", "16:00", "19:00", 127, 40, 25, True)]
+    assert "schedule replaced with 3 rule(s)" in events()[-1]
+    err, d = call(c, "undo_schedule_change")
+    assert not err and rules() == before
+    assert call(c, "undo_schedule_change")[1]["done"] is False      # only one level
+
+
+def test_replace_schedule_all_or_nothing(ctl):
+    c, _ = ctl
+    add_rule("charge", "00:00", "04:00", 80)
+    before = rules()
+    bad = FLUX + [{"action": "export", "start": "19:00", "end": "20:00", "target_soc": 10}]
+    err, msg = call(c, "replace_schedule", {"rules": bad})
+    assert err and msg.startswith("Rule 4:") and "reserve" in msg
+    assert rules() == before
+
+
+def test_rule_checks(ctl):
+    c, _ = ctl
+    for spec, why in [({"action": "charge", "start": "02:00", "end": "05:00"}, "target_soc"),
+                      ({"action": "boost", "start": "02:00", "end": "05:00"}, "Unknown action"),
+                      ({"action": "hold", "start": "02:00", "end": "02:00"}, "30-minute"),
+                      ({"action": "hold", "start": "25:00", "end": "02:00"}, "Invalid time"),
+                      ({"action": "hold", "start": "01:00", "end": "02:00", "days": ["Funday"]}, "Unknown day"),
+                      ({"action": "hold", "start": "01:00", "end": "02:00", "power_pct": 0}, "power_pct")]:
+        err, msg = call(c, "create_rule", spec)
+        assert err and why in msg, (spec, msg)
+    assert rules() == []
+
+
+def test_no_charge_rule_in_axle_window(ctl):
+    c, _ = ctl
+    ds.AXLE_ENABLED = True
+    ds.AXLE_NO_CHARGE_WINDOW = ("16:00", "19:00")
+    err, msg = call(c, "create_rule", {"action": "charge", "start": "18:30", "end": "20:00",
+                                       "target_soc": 60})
+    assert err and "no-charge window" in msg
+    assert not call(c, "create_rule", {"action": "charge", "start": "19:00", "end": "20:00",
+                                       "target_soc": 60})[0]
+    assert not call(c, "create_rule", {"action": "hold", "start": "16:00", "end": "19:00"})[0]
+
+
+def test_update_and_delete_rule(ctl):
+    c, _ = ctl
+    rid = add_rule("charge", "02:00", "05:00", 95)
+    err, d = call(c, "update_rule", {"rule_id": rid, "start": "01:30", "power_pct": 60,
+                                     "days": ["Sat", "Sun"]})
+    assert not err
+    assert rules() == [("charge", "01:30", "05:00", 96, 95, 30, True)]
+    err, d = call(c, "update_rule", {"rule_id": rid, "action": "hold"})
+    assert not err and rules()[0][4] is None
+    err, d = call(c, "delete_rule", {"rule_id": rid})
+    assert not err and rules() == []
+    call(c, "undo_schedule_change")
+    assert len(rules()) == 1
+
+
+def test_create_rule_limit(ctl):
+    c, _ = ctl
+    for h in range(ds._MCP_MAX_RULES):
+        add_rule("hold", f"{h:02d}:00", f"{h:02d}:30", None)
+    err, msg = call(c, "create_rule", {"action": "hold", "start": "21:00", "end": "21:30"})
+    assert err and "already has" in msg
+
+
+def test_schedule_settings_and_undo(ctl):
+    c, _ = ctl
+    err, d = call(c, "set_schedule_settings", {"baseline": "storage", "baseline_reserve": 30})
+    assert not err and ds.SCHEDULER_BASELINE == "storage" and ds.SCHEDULER_BASELINE_SOC_RESERVE == 30
+    call(c, "undo_schedule_change")
+    assert ds.SCHEDULER_BASELINE == "eco" and ds.SCHEDULER_BASELINE_SOC_RESERVE == 40
+    assert call(c, "set_schedule_settings", {})[0]
+    assert call(c, "set_schedule_settings", {"baseline": "turbo"})[0]
+
+
+def test_reserve_cannot_rise_above_an_export_rule(ctl):
+    c, _ = ctl
+    add_rule("export", "16:00", "19:00", 40)
+    err, msg = call(c, "set_schedule_settings", {"baseline_reserve": 50})
+    assert err and "Raise its target" in msg and ds.SCHEDULER_BASELINE_SOC_RESERVE == 40
+
+
+def test_rule_target_change_can_be_undone(ctl):
+    c, _ = ctl
+    rid = add_rule("charge", "02:00", "05:00", 95)
+    call(c, "set_rule_target", {"rule_id": rid, "target_soc": 70})
+    call(c, "undo_schedule_change")
+    assert rules()[0][4] == 95

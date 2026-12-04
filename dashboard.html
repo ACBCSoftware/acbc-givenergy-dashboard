@@ -1496,11 +1496,15 @@ body.tiled #hist-series-row{flex-basis:100%}
       </div>
       <div class="sett-section">
         <div class="sett-heading">AI assistants (MCP)</div>
-        <div class="sett-hint">Lets the AI assistant you already use (Claude, ChatGPT, LM Studio, Cursor and others that support <span style="color:var(--text)">MCP</span>) read this dashboard: live status, history, costs, the schedule, prices and the solar forecast. It is <span style="color:var(--text)">read-only</span>: the AI cannot change anything.</div>
+        <div class="sett-hint">Lets the AI assistant you already use (Claude, ChatGPT, LM Studio, Cursor and others that support <span style="color:var(--text)">MCP</span>) read this dashboard: live status, history, costs, the schedule, prices and the solar forecast. It is <span style="color:var(--text)">read-only</span> unless you also turn on Allow control.</div>
         <div class="sett-hint" style="margin-top:6px">Privacy: the AI provider sees the figures it looks up to answer you, and nothing else.</div>
         <div class="sett-row"><label>Enable</label>
           <label class="sw"><input id="s-mcp-enabled" type="checkbox"><span class="track"></span></label>
         </div>
+        <div class="sett-row"><label>Allow control</label>
+          <label class="sw"><input id="s-mcp-control" type="checkbox"><span class="track"></span></label>
+        </div>
+        <div class="sett-hint" style="opacity:.7">Lets the AI program your schedule (add, change or delete rules, or put in a whole schedule you worked out together, and change the scheduler settings), start or cancel a quick charge or export, and hold the battery until a time. It goes through the same checks as the Schedule page, plus: exports never below the scheduler reserve, no charging in the no-charge window or through an Axle event, at most 10 changes an hour, and each one is written to the event log. The last AI schedule change can always be undone. Reconnect your AI app after changing this.</div>
         <div class="tr-fetch-row">
           <button class="ctrl-btn ctrl-btn-sm" id="s-mcp-new" onclick="mcpToken(false)">Make access token</button>
           <button class="ctrl-btn ctrl-btn-sm" id="s-mcp-revoke" onclick="mcpToken(true)">Revoke</button>
@@ -4425,6 +4429,7 @@ async function loadSettings() {
     $('s-axle-nocharge').value = s.axle_no_charge_window || '16:00-19:00';
     _axleShowState(s);
     $('s-mcp-enabled').checked = !!s.mcp_enabled;
+    $('s-mcp-control').checked = !!s.mcp_allow_control;
     $('s-mcp-tokenbox').style.display = 'none';
     _mcpShowState(s.mcp_configured, null);
     $('s-sf-postcode').value = s.sf_postcode || '';
@@ -4767,6 +4772,7 @@ async function _doSaveSettings(msgEl) {
     axle_deep_floor_window: $('s-axle-deepwin').value.trim() || '19:00-02:00',
     axle_no_charge_window:  $('s-axle-nocharge').value.trim() || '16:00-19:00',
     mcp_enabled:          $('s-mcp-enabled').checked,
+    mcp_allow_control:    $('s-mcp-control').checked,
     pred_battery_kwh:     parseFloat($('s-pred-kwh').value)        || 0,
     pred_pessimism_factor:parseFloat($('s-pred-pessimism').value)   || 0.85,
     pred_evening_reserve: parseFloat($('s-pred-reserve').value)     || 3.0,
