@@ -532,6 +532,9 @@ input.tr-region-input{flex:0 0 44px;max-width:44px;text-align:center;text-transf
 .tr-fetch-status{font-size:.72rem;color:var(--muted);flex:1;line-height:1.4}
 .tr-fetch-status.ok{color:#4ade80}
 .tr-fetch-status.err{color:#f87171}
+.mcp-token{font-family:ui-monospace,Consolas,monospace;font-size:.74rem;word-break:break-all;background:rgba(0,0,0,0.35);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-top:6px;user-select:all}
+.mcp-setup summary{cursor:pointer;font-size:.8rem;color:var(--text);padding:6px 0}
+.mcp-setup pre{font-family:ui-monospace,Consolas,monospace;font-size:.7rem;white-space:pre-wrap;word-break:break-all;background:rgba(0,0,0,0.35);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin:4px 0 8px}
 .agile-info-card{
   background:var(--card);border:1px solid var(--border);border-radius:10px;
   padding:10px 14px;margin-top:4px;
@@ -1490,6 +1493,42 @@ body.tiled #hist-series-row{flex-basis:100%}
         </div>
         <div id="s-axle-next" style="font-size:.78rem;color:var(--muted);padding:4px 0 2px"></div>
         <div id="s-axle-last" style="font-size:.78rem;color:var(--muted);padding:2px 0 4px"></div>
+      </div>
+      <div class="sett-section">
+        <div class="sett-heading">AI assistants (MCP)</div>
+        <div class="sett-hint">Lets the AI assistant you already use (Claude, ChatGPT, LM Studio, Cursor and others that support <span style="color:var(--text)">MCP</span>) read this dashboard: live status, history, costs, the schedule, prices and the solar forecast. It is <span style="color:var(--text)">read-only</span>: the AI cannot change anything.</div>
+        <div class="sett-hint" style="margin-top:6px">Privacy: the AI provider sees the figures it looks up to answer you, and nothing else.</div>
+        <div class="sett-row"><label>Enable</label>
+          <label class="sw"><input id="s-mcp-enabled" type="checkbox"><span class="track"></span></label>
+        </div>
+        <div class="tr-fetch-row">
+          <button class="ctrl-btn ctrl-btn-sm" id="s-mcp-new" onclick="mcpToken(false)">Make access token</button>
+          <button class="ctrl-btn ctrl-btn-sm" id="s-mcp-revoke" onclick="mcpToken(true)">Revoke</button>
+          <span id="s-mcp-status" class="tr-fetch-status"></span>
+        </div>
+        <div id="s-mcp-tokenbox" style="display:none">
+          <div class="mcp-token" id="s-mcp-token"></div>
+          <div class="sett-hint" style="color:#fbbf24">Copy it now. It is not stored and won't be shown again (make a new one if it is lost).</div>
+        </div>
+        <div class="sett-hint" style="margin-top:8px">Address: <span id="s-mcp-url" style="color:var(--text)"></span></div>
+        <details class="mcp-setup">
+          <summary>Setup for Claude Desktop</summary>
+          <div class="sett-hint">Needs Node.js. Add this to <span style="color:var(--text)">claude_desktop_config.json</span> (Claude &rsaquo; Settings &rsaquo; Developer &rsaquo; Edit Config), then restart Claude.</div>
+          <pre id="s-mcp-cfg-desktop"></pre>
+        </details>
+        <details class="mcp-setup">
+          <summary>Setup for LM Studio, Cursor and others</summary>
+          <div class="sett-hint">Add this to the app's <span style="color:var(--text)">mcp.json</span>.</div>
+          <pre id="s-mcp-cfg-json"></pre>
+        </details>
+        <details class="mcp-setup">
+          <summary>Setup for Claude Code</summary>
+          <pre id="s-mcp-cfg-cc"></pre>
+        </details>
+        <details class="mcp-setup">
+          <summary>Claude.ai, ChatGPT and phone apps</summary>
+          <div class="sett-hint">These connect from the provider's cloud, so they need the dashboard on a public <span style="color:var(--text)">https</span> address (for example a Cloudflare Tunnel or Tailscale Funnel). Then add it as a custom connector with that address ending in /mcp. Anyone with the token can read your data, so keep it private and revoke it if in doubt.</div>
+        </details>
       </div>
       <div class="sett-section">
         <div class="sett-heading">Year in Review Projection</div>
@@ -4385,6 +4424,9 @@ async function loadSettings() {
     $('s-axle-deepwin').value  = s.axle_deep_floor_window || '19:00-02:00';
     $('s-axle-nocharge').value = s.axle_no_charge_window || '16:00-19:00';
     _axleShowState(s);
+    $('s-mcp-enabled').checked = !!s.mcp_enabled;
+    $('s-mcp-tokenbox').style.display = 'none';
+    _mcpShowState(s.mcp_configured, null);
     $('s-sf-postcode').value = s.sf_postcode || '';
     $('s-sf-lat').value = s.sf_latitude      || '';
     $('s-sf-lon').value = s.sf_longitude     || '';
@@ -4560,6 +4602,54 @@ async function axleTest() {
   }
 }
 
+// ── AI assistants (MCP) ─────────────────────────────────────────────────────
+// The token is made on the server and shown once. Until a new one is made the
+// setup snippets show a placeholder in its place.
+function _mcpShowState(configured, token) {
+  const url = location.origin + '/mcp';
+  const tok = token || 'YOUR_TOKEN';
+  $('s-mcp-url').textContent = url;
+  $('s-mcp-revoke').style.display = configured ? '' : 'none';
+  $('s-mcp-new').textContent = configured ? 'Make new token' : 'Make access token';
+  const st = $('s-mcp-status');
+  st.className = 'tr-fetch-status';
+  st.textContent = configured ? 'A token is set' : 'No token yet';
+  const http = location.protocol === 'http:' ? ', "--allow-http"' : '';
+  $('s-mcp-cfg-desktop').textContent =
+    '{\n  "mcpServers": {\n    "givenergy": {\n      "command": "npx",\n' +
+    '      "args": ["-y", "mcp-remote", "' + url + '"' + http + ', "--header", "Authorization:${AUTH}"],\n' +
+    '      "env": {"AUTH": "Bearer ' + tok + '"}\n    }\n  }\n}';
+  $('s-mcp-cfg-json').textContent =
+    '{\n  "mcpServers": {\n    "givenergy": {\n      "url": "' + url + '",\n' +
+    '      "headers": {"Authorization": "Bearer ' + tok + '"}\n    }\n  }\n}';
+  $('s-mcp-cfg-cc').textContent =
+    'claude mcp add --transport http givenergy ' + url +
+    ' --header "Authorization: Bearer ' + tok + '"';
+}
+
+async function mcpToken(revoke) {
+  if (revoke && !confirm('Revoke the AI access token? Any AI app using it stops working, and AI access is switched off.')) return;
+  if (!revoke && $('s-mcp-revoke').style.display !== 'none' &&
+      !confirm('Make a new token? The old one stops working.')) return;
+  const st = $('s-mcp-status');
+  st.className = 'tr-fetch-status'; st.textContent = revoke ? 'Revoking…' : 'Making token…';
+  try {
+    const r = await fetch('/api/mcp/token', {method:'POST', headers:_settHeaders(),
+      body: JSON.stringify({action: revoke ? 'revoke' : 'new'})});
+    const j = await r.json();
+    if (!j.ok) { st.className = 'tr-fetch-status err'; st.textContent = j.error || 'Failed'; return; }
+    _mcpShowState(!revoke, j.token);
+    $('s-mcp-enabled').checked = !!j.enabled;
+    $('s-mcp-tokenbox').style.display = j.token ? '' : 'none';
+    $('s-mcp-token').textContent = j.token || '';
+    st.className = 'tr-fetch-status ok';
+    st.textContent = revoke ? 'Token revoked, AI access off'
+      : (j.enabled ? 'New token made. Put it in your AI app now' : 'New token made. Switch Enable on and Save');
+  } catch(e) {
+    st.className = 'tr-fetch-status err'; st.textContent = 'Could not reach the dashboard';
+  }
+}
+
 // ── Solar breakdown ─────────────────────────────────────────────────────────
 // Reachable only when the EcoFlow integration is on. Shows the inverter's own
 // array and the plug-in system separately, because once they are added together
@@ -4676,6 +4766,7 @@ async function _doSaveSettings(msgEl) {
     axle_max_soc:         parseInt($('s-axle-maxsoc').value) || 100,
     axle_deep_floor_window: $('s-axle-deepwin').value.trim() || '19:00-02:00',
     axle_no_charge_window:  $('s-axle-nocharge').value.trim() || '16:00-19:00',
+    mcp_enabled:          $('s-mcp-enabled').checked,
     pred_battery_kwh:     parseFloat($('s-pred-kwh').value)        || 0,
     pred_pessimism_factor:parseFloat($('s-pred-pessimism').value)   || 0.85,
     pred_evening_reserve: parseFloat($('s-pred-reserve').value)     || 3.0,

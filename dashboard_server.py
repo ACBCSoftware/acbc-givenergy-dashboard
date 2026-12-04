@@ -225,6 +225,11 @@ AXLE_MAX_SOC   = max(4, min(100, _cfg.getint("axle", "max_soc", fallback=100)))
 AXLE_DEEP_FLOOR_WINDOW = _axle_window("deep_floor_window", "19:00-02:00")
 AXLE_NO_CHARGE_WINDOW  = _axle_window("no_charge_window",  "16:00-19:00")
 
+# AI assistants (MCP). Off until switched on in Settings; the token is stored
+# only as a SHA-256 hash.
+MCP_ENABLED    = _cfg.getboolean("mcp", "enabled", fallback=False)
+MCP_TOKEN_HASH = _cfg.get("mcp", "token_hash", fallback="").strip()
+
 # ── Quick Actions (1-hour manual charge / discharge buttons) ─────────────────
 # Buttons shown on the home page when enabled; each runs for up to 1 hour then
 # auto-reverts to the same baseline the scheduler uses.
@@ -5383,6 +5388,11 @@ def get_logs():
     if not _action_authorised():
         return jsonify({"ok": False, "error": "Unauthorised"}), 401
     limit = min(500, max(1, int(request.args.get("limit", 100))))
+    return jsonify(_log_rows(limit))
+
+
+def _log_rows(limit: int) -> list:
+    """Newest-first control commands and events, merged (Logs view and MCP)."""
     out = []
     with _db() as conn:
         for r in conn.execute(
@@ -5404,7 +5414,7 @@ def get_logs():
                 "message": r["message"],
             })
     out.sort(key=lambda x: x["ts"], reverse=True)
-    return jsonify(out[:limit])
+    return out[:limit]
 
 @app.route("/api/colours")
 def get_colours():
@@ -5898,6 +5908,8 @@ def get_settings():
         "axle_event":         _axle_desc(_axle_event) if _axle_event else None,
         "axle_event_opted_out": bool(_axle_event and _axle_event["opted_out"]),
         "axle_last_result":   _axle_last_result,
+        "mcp_enabled":        MCP_ENABLED,
+        "mcp_configured":     bool(MCP_TOKEN_HASH),
         # API keys and tokens are intentionally never returned to the browser
     })
 
@@ -6201,6 +6213,17 @@ def save_settings():
             _axle_event, _axle_status = None, "off"
     if _axle_touched:
         _axle_wake.set()                           # poll now, not in up to 10 min
+
+    # ── AI assistants (MCP) ───────────────────────────────────────────────────
+    global MCP_ENABLED
+    if "mcp_enabled" in data:
+        want = bool(data["mcp_enabled"])
+        if want and not MCP_TOKEN_HASH:
+            return jsonify({"ok": False, "error": "Make an access token before turning AI access on"}), 400
+        if want != MCP_ENABLED:
+            _log_event("info", f"AI assistant access {'enabled' if want else 'disabled'}")
+        MCP_ENABLED = want
+        _set("mcp", "enabled", "yes" if want else "no")
 
     with open(_CONFIG_PATH, "w") as f:
         cfg.write(f)
@@ -6899,7 +6922,12 @@ def api_hourly():
     day = request.args.get("day", "")
     if not day:
         return jsonify({"ok": False, "error": "day required"}), 400
+    return jsonify({"ok": True, "day": day, "hours": _hourly_rows(day)})
 
+
+def _hourly_rows(day: str) -> list:
+    """The 24 hours of one day ('YYYY-MM-DD'): energy per hour from counter
+    deltas, with SoC and temperature averages. Shared with the MCP tools."""
     with _db() as conn:
         # Last counter values at the end of each hour (post-midnight-reset safe)
         last_rows = conn.execute("""
@@ -6958,8 +6986,7 @@ def api_hourly():
             "t_battery":    round(a["tb"], 1)  if a and a["tb"]  is not None else None,
             "t_heatsink":   round(a["th"], 1)  if a and a["th"]  is not None else None,
         })
-
-    return jsonify({"ok": True, "day": day, "hours": hours})
+    return hours
 
 
 # ── Year in Review ────────────────────────────────────────────────────────────
@@ -9602,6 +9629,523 @@ def _parse_frame_ancestors(raw: str) -> list:
 
 
 FRAME_ANCESTORS = _parse_frame_ancestors(FRAME_ANCESTORS_RAW)
+
+
+# ── AI assistants: MCP server (v3.5) ───────────────────────────────────────────
+# Lets the user's own AI (Claude, ChatGPT, LM Studio, Cursor ...) read the
+# dashboard through the Model Context Protocol. Streamable HTTP transport with
+# JSON replies only (no SSE stream, no sessions): every POST /mcp carries one
+# JSON-RPC message and gets its answer straight back. Plain JSON-RPC, so no
+# library is needed.
+#
+# Phase 1 is read-only. No tool opens a connection to the inverter (the dongle
+# is single-client, see #63): live figures come from the listen loop's cache,
+# history from the same helpers the UI uses, so the AI sees the UI's numbers.
+#
+# Always token-protected, whatever require_auth says. Only a SHA-256 hash of
+# the token is stored; the token itself is shown once, when it is made.
+
+_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+_MCP_RATE_MAX = 120                 # requests per minute, all clients together
+_mcp_hits: list = []
+_mcp_hits_lock = threading.Lock()
+
+_MCP_INSTRUCTIONS = (
+    "ACBC GivEnergy Dashboard: a home solar and battery system. Read-only tools. "
+    "Power is in watts (W), energy in kWh, money in pence (p) with the currency "
+    "symbol given; costs include the standing charge where stated. Times are the "
+    "home's local time (UK). Use the tools for every figure and don't estimate or "
+    "total numbers yourself when a tool can give them: get_energy_history already "
+    "sums any date range. 'home' is the house's consumption, 'plugin' is plug-in "
+    "solar (EcoFlow) that is not wired through the inverter."
+)
+
+
+def _mcp_token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _mcp_token_ok(header: str) -> bool:
+    if not MCP_TOKEN_HASH or not header.startswith("Bearer "):
+        return False
+    return hmac.compare_digest(_mcp_token_hash(header[7:].strip()), MCP_TOKEN_HASH)
+
+
+def _mcp_rate_ok(now: float = None) -> bool:
+    now = time.time() if now is None else now
+    with _mcp_hits_lock:
+        while _mcp_hits and _mcp_hits[0] < now - 60:
+            _mcp_hits.pop(0)
+        if len(_mcp_hits) >= _MCP_RATE_MAX:
+            return False
+        _mcp_hits.append(now)
+        return True
+
+
+def _mcp_origin_ok(origin: str, host: str) -> bool:
+    """MCP servers must refuse browser requests from other sites (DNS
+    rebinding). Desktop and cloud clients send no Origin at all."""
+    if not origin:
+        return True
+    return urllib.parse.urlsplit(origin).netloc.lower() == (host or "").lower()
+
+
+class _McpToolError(Exception):
+    """A tool failed in a way the AI should be told about (bad dates, no data)."""
+
+
+def _mcp_local(ts: float) -> str:
+    return _alexa_now(ts).strftime("%Y-%m-%d %H:%M")
+
+
+def _mcp_date(v, name: str):
+    try:
+        return datetime.strptime(str(v), "%Y-%m-%d").date()
+    except ValueError:
+        raise _McpToolError(f"{name} must be a date like 2026-12-04")
+
+
+# ·· Tools ····················································································
+
+def _mcp_live_status(_args: dict) -> dict:
+    d = _alexa_live()
+    if not d or not d.get("ok", True) or "soc" not in d:
+        raise _McpToolError("No live data yet - the dashboard is still connecting to the inverter.")
+    now = time.time()
+
+    def direction(on_a, on_b, a, b):
+        return a if d.get(on_a) else b if d.get(on_b) else "idle"
+
+    out = {
+        "time": _mcp_local(now),
+        "data_age_s": int(now - d["ts"]) if d.get("ts") else None,
+        "battery_soc_pct": d.get("soc"),
+        "battery_capacity_kwh": _battery_capacity_kwh(),
+        "solar_w": d.get("solar_w"),
+        "home_w": d.get("home_w"),
+        "battery_w": d.get("battery_w"),
+        "battery": direction("battery_charging", "battery_discharging", "charging", "discharging"),
+        "grid_w": d.get("grid_w"),
+        "grid": direction("grid_importing", "grid_exporting", "importing", "exporting"),
+        "inverter_status": d.get("status"),
+        "battery_temp_c": d.get("t_battery"),
+        "inverter_temp_c": d.get("t_heatsink"),
+        "today": {
+            "solar_kwh": d.get("solar_today"),
+            "grid_import_kwh": d.get("grid_in_today"),
+            "grid_export_kwh": d.get("grid_out_today"),
+            "battery_charge_kwh": d.get("bat_chg_today"),
+            "battery_discharge_kwh": d.get("bat_dis_today"),
+        },
+        "scheduler": {"enabled": SCHEDULER_ENABLED, "status": _sched_last_status,
+                      "baseline": SCHEDULER_BASELINE},
+        "quick_charge_active": d.get("quick_charge_active", False),
+        "quick_export_active": d.get("quick_discharge_active", False),
+    }
+    if ECOFLOW_ENABLED:
+        out["plugin_solar_w"] = d.get("plugin_w")
+        out["today"]["plugin_solar_kwh"] = d.get("plugin_today")
+    if _tariff_configured():
+        out["today"].update({
+            "currency_symbol": TARIFF_CURRENCY,
+            "import_cost_p": d.get("import_cost_p"),
+            "export_income_p": d.get("export_income_p"),
+            "standing_charge_p": TARIFF_STANDING_P,
+        })
+        out["rate_now"] = {"import_p_per_kwh": round(_tariff_import_rate(now), 2),
+                           "export_p_per_kwh": round(_tariff_export_rate(now), 2)}
+    if AXLE_ENABLED:
+        ev = _axle_event
+        out["axle_grid_event"] = None if not ev else {
+            "start": _mcp_local(ev["start"]), "end": _mcp_local(ev["end"]),
+            "type": ev["type"], "opted_out": ev["opted_out"],
+            "active_now": ev["start"] <= now < ev["end"]}
+    return out
+
+
+def _mcp_day_costs(days: list) -> dict:
+    """day -> (import p, export p, standing p), the same figures History uses."""
+    if not days or not _tariff_configured():
+        return {}
+    if not TARIFF_TOU:
+        return {}                     # flat rate: worked out from the kWh below
+    today = datetime.now().strftime("%Y-%m-%d")
+    past = [x for x in days if x != today]
+    out = {}
+    if past:
+        _ensure_daily_costs(past)
+        with _db() as conn:
+            for i in range(0, len(past), 500):
+                chunk = past[i:i + 500]
+                for r in conn.execute(
+                        "SELECT date, import_cost_p, export_income_p, standing_charge_p "
+                        f"FROM daily_costs WHERE date IN ({','.join('?' * len(chunk))})", chunk):
+                    out[r[0]] = (r[1] or 0, r[2] or 0, r[3] or 0)
+    if today in days:
+        with _lock:
+            out[today] = (_cached.get("import_cost_p", 0) or 0,
+                          _cached.get("export_income_p", 0) or 0, TARIFF_STANDING_P)
+    return out
+
+
+def _mcp_group_key(day: str, group: str) -> str:
+    if group == "day":
+        return day
+    if group == "month":
+        return day[:7]
+    if group == "year":
+        return day[:4]
+    d = datetime.strptime(day, "%Y-%m-%d").date()
+    return (d - timedelta(days=d.weekday())).isoformat()       # Monday
+
+
+def _mcp_energy_history(args: dict) -> dict:
+    group = str(args.get("group_by") or "day").lower()
+    if group not in ("day", "week", "month", "year"):
+        raise _McpToolError("group_by must be day, week, month or year")
+    today = _alexa_now().date()
+    end = _mcp_date(args["end_date"], "end_date") if args.get("end_date") else today
+    if not args.get("start_date"):
+        raise _McpToolError("start_date is required")
+    start = _mcp_date(args["start_date"], "start_date")
+    end = min(end, today)
+    if start > end:
+        raise _McpToolError("start_date is after end_date (or in the future)")
+    if group == "day" and (end - start).days > 400:
+        raise _McpToolError("For more than 400 days, group by week, month or year")
+    _ensure_daily_totals()
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT day, s, gi, go_, bc, bd, p FROM daily_totals WHERE day BETWEEN ? AND ? "
+            "ORDER BY day", (start.isoformat(), end.isoformat())).fetchall()
+    costs = _mcp_day_costs([r["day"] for r in rows])
+    flat = _tariff_configured() and not TARIFF_TOU
+    fields = ("s", "gi", "go_", "bc", "bd", "p", "imp", "exp", "sc")
+
+    def blank():
+        return {k: 0.0 for k in fields} | {"days": 0}
+
+    groups: dict = {}
+    total = blank()
+    for r in rows:
+        if flat:
+            c = ((r["gi"] or 0) * TARIFF_IMPORT_P, (r["go_"] or 0) * TARIFF_EXPORT_P,
+                 TARIFF_STANDING_P)
+        else:
+            c = costs.get(r["day"], (0, 0, 0))
+        for g in (groups.setdefault(_mcp_group_key(r["day"], group), blank()), total):
+            for k in ("s", "gi", "go_", "bc", "bd", "p"):
+                g[k] += r[k] or 0
+            g["imp"] += c[0]; g["exp"] += c[1]; g["sc"] += c[2]
+            g["days"] += 1
+
+    def shape(key, g):
+        o = {"period": key, "days_with_data": g["days"],
+             "solar_kwh": round(g["s"] + g["p"], 2),
+             "home_kwh": round(max(0, g["s"] + g["p"] + g["gi"] + g["bd"] - g["go_"] - g["bc"]), 2),
+             "grid_import_kwh": round(g["gi"], 2), "grid_export_kwh": round(g["go_"], 2),
+             "battery_charge_kwh": round(g["bc"], 2), "battery_discharge_kwh": round(g["bd"], 2)}
+        if ECOFLOW_ENABLED or g["p"]:
+            o["plugin_solar_kwh"] = round(g["p"], 2)
+        if _tariff_configured():
+            o.update({"import_cost_p": round(g["imp"], 2), "export_income_p": round(g["exp"], 2),
+                      "standing_charge_p": round(g["sc"], 2),
+                      "net_cost_p": round(g["imp"] + g["sc"] - g["exp"], 2)})
+        return o
+
+    out = {"start_date": start.isoformat(), "end_date": end.isoformat(), "group_by": group,
+           "periods": [shape(k, g) for k, g in groups.items()],
+           "total": shape(f"{start.isoformat()} to {end.isoformat()}", total)}
+    if _tariff_configured():
+        out["currency_symbol"] = TARIFF_CURRENCY
+        pending = _costs_pending()
+        if pending:
+            out["note"] = (f"Costs for {pending} day(s) are still being worked out in the "
+                           "background, so cost figures may be low. Ask again in a few minutes.")
+    if not rows:
+        out["note"] = "No data recorded in this date range."
+    return out
+
+
+def _mcp_hourly(args: dict) -> dict:
+    day = _mcp_date(args.get("date", ""), "date").isoformat()
+    hours = _hourly_rows(day)
+    if not any(h["soc"] is not None for h in hours):
+        raise _McpToolError(f"No data recorded on {day}")
+    return {"date": day, "hours": hours,
+            "note": "Energy per hour in kWh. soc is the hour's average battery %."}
+
+
+def _mcp_year_review(args: dict) -> dict:
+    year = int(args.get("year") or datetime.now().year)
+    if not 2000 <= year <= 2100:
+        raise _McpToolError("year looks wrong")
+    return _year_review_data(year)
+
+
+_MCP_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _mcp_schedule(_args: dict) -> dict:
+    with _db() as conn:
+        rules = [_rule_row(r) for r in conn.execute(
+            "SELECT * FROM schedules ORDER BY start_hhmm, id")]
+    for r in rules:
+        m = r.pop("days_mask")
+        r["days"] = "every day" if m == 127 else ", ".join(
+            n for i, n in enumerate(_MCP_DAYS) if m & (1 << i))
+        r["power_pct_of_max"] = r.pop("power_pct") * 2       # stored 0-50 = 0-100%
+    out = {"scheduler_enabled": SCHEDULER_ENABLED, "status": _sched_last_status,
+           "baseline_mode_outside_rules": SCHEDULER_BASELINE,
+           "baseline_reserve_soc_pct": SCHEDULER_BASELINE_SOC_RESERVE,
+           "max_charge_w": MAX_CHARGE_W, "max_discharge_w": MAX_DISCHARGE_W,
+           "rules": rules,
+           "note": ("Rules run in 30-minute blocks. charge fills to target_soc; export "
+                    "sends the battery to the grid down to target_soc; hold keeps the "
+                    "battery from discharging.")}
+    if AXLE_ENABLED:
+        out["axle"] = {"min_soc_pct_in_evening_events": AXLE_MIN_SOC,
+                       "max_soc_pct_before_events": AXLE_MAX_SOC,
+                       "evening_window": "-".join(AXLE_DEEP_FLOOR_WINDOW),
+                       "no_charge_window": "-".join(AXLE_NO_CHARGE_WINDOW)}
+    return out
+
+
+def _mcp_tariff(args: dict) -> dict:
+    if not _tariff_configured():
+        raise _McpToolError("No tariff is set up in the dashboard.")
+    now = time.time()
+    hours = max(1, min(48, int(args.get("hours") or 24)))
+    slots = _alexa_rate_slots(now, hours)
+    out = {"source": TARIFF_SOURCE, "currency_symbol": TARIFF_CURRENCY,
+           "standing_charge_p_per_day": TARIFF_STANDING_P,
+           "import_now_p_per_kwh": round(_tariff_import_rate(now), 2),
+           "export_now_p_per_kwh": round(_tariff_export_rate(now), 2),
+           "price_bands": []}
+    # Runs of half hours at the same prices, merged into one band each (a TOU
+    # day is a handful of bands rather than 48 lines).
+    for t, r in slots:
+        imp, exp = round(r, 2), round(_tariff_export_rate(t), 2)
+        bands = out["price_bands"]
+        if bands and bands[-1]["import_p_per_kwh"] == imp and bands[-1]["export_p_per_kwh"] == exp:
+            bands[-1]["to"] = _mcp_local(t + 1800)
+        else:
+            bands.append({"from": _mcp_local(t), "to": _mcp_local(t + 1800),
+                          "import_p_per_kwh": imp, "export_p_per_kwh": exp})
+    best = _alexa_cheapest(slots, 4)
+    if best and not _alexa_flat(slots):
+        out["cheapest_2h_import"] = {"start": _mcp_local(best[0]),
+                                     "average_p_per_kwh": round(best[1], 2)}
+    return out
+
+
+def _mcp_forecast(_args: dict) -> dict:
+    out = {}
+    if _sf_configured():
+        with _lock:
+            sf = dict(_sf_cached)
+        if sf:
+            now = datetime.now()
+            keep = {now.date().isoformat(), (now.date() + timedelta(days=1)).isoformat()}
+            out["solar_forecast"] = {
+                "source": "Forecast.Solar",
+                "kwh_by_day": {x["date"]: round(x["value"] / 1000, 2)
+                               for x in sf.get("watt_hours_day", [])},
+                "kwh_by_hour": {x["timestamp"][:16]: round(x["value"] / 1000, 2)
+                                for x in sf.get("watt_hours_period", [])
+                                if x["timestamp"][:10] in keep and x["value"]},
+            }
+            typical = _alexa_recent_solar()
+            if typical:
+                out["solar_forecast"]["average_daily_solar_last_14_days_kwh"] = round(typical, 2)
+        else:
+            out["solar_forecast"] = "configured but not fetched yet"
+    else:
+        out["solar_forecast"] = "not set up"
+    with _lock:
+        wx = dict(_weather_cached)
+    out["weather_now"] = wx or "not set up"
+    if wx and "weather_code" in wx:
+        wx["description"] = _MET_WEATHER.get(wx["weather_code"], "")
+    return out
+
+
+def _mcp_event_log(args: dict) -> dict:
+    limit = max(1, min(200, int(args.get("limit") or 50)))
+    rows = _log_rows(limit)
+    return {"entries": [{"time": _mcp_local(r["ts"]), "kind": r["kind"], "message": r["message"]}
+                        for r in rows]}
+
+
+_DATE = {"type": "string", "description": "YYYY-MM-DD"}
+_MCP_TOOLS = {
+    "get_live_status": (_mcp_live_status, "Live status",
+        "Right now: battery % and power flows (solar, home, battery, grid), today's "
+        "running totals and costs, current import/export rate, scheduler state and "
+        "any Axle grid event.", {}, []),
+    "get_energy_history": (_mcp_energy_history, "Energy history",
+        "Energy (kWh) and costs for any date range, as one row per day, week, month or "
+        "year plus a total for the whole range. Use it for comparisons such as this "
+        "month against last month, or this year against last year.",
+        {"start_date": _DATE, "end_date": {**_DATE, "description": "YYYY-MM-DD, default today"},
+         "group_by": {"type": "string", "enum": ["day", "week", "month", "year"],
+                      "description": "default day"}}, ["start_date"]),
+    "get_hourly": (_mcp_hourly, "Hour-by-hour day",
+        "One day hour by hour: kWh for solar, home, grid and battery, plus average "
+        "battery % and temperatures.", {"date": _DATE}, ["date"]),
+    "get_year_review": (_mcp_year_review, "Year review",
+        "A year's summary: totals, records, best and worst days and months, and savings.",
+        {"year": {"type": "integer", "description": "default this year"}}, []),
+    "get_schedule": (_mcp_schedule, "Schedule",
+        "The battery schedule: whether it is on, each charge/hold/export rule with its "
+        "times, days and target %, the mode used outside rules, and Axle event limits.",
+        {}, []),
+    "get_tariff": (_mcp_tariff, "Tariff and prices",
+        "Electricity prices: import and export rate now, the standing charge, each "
+        "half hour ahead, and the cheapest two-hour window.",
+        {"hours": {"type": "integer", "description": "how far ahead, 1-48, default 24"}}, []),
+    "get_forecast": (_mcp_forecast, "Solar forecast and weather",
+        "Solar generation forecast for today and tomorrow (by day and by hour), the "
+        "recent average for comparison, and the current weather.", {}, []),
+    "get_event_log": (_mcp_event_log, "Event log",
+        "Recent dashboard events and control actions, newest first: scheduler "
+        "changes, Axle events, errors.",
+        {"limit": {"type": "integer", "description": "1-200, default 50"}}, []),
+}
+
+
+def _mcp_tool_list() -> list:
+    return [{"name": name, "title": title, "description": desc,
+             "inputSchema": {"type": "object", "properties": props, "required": req,
+                             "additionalProperties": False},
+             "annotations": {"title": title, "readOnlyHint": True, "openWorldHint": False}}
+            for name, (_fn, title, desc, props, req) in _MCP_TOOLS.items()]
+
+
+def _mcp_call(params: dict) -> dict:
+    name = params.get("name")
+    args = params.get("arguments") or {}
+    if name not in _MCP_TOOLS or not isinstance(args, dict):
+        raise _McpRpcError(-32602, f"Unknown tool: {name}")
+    t0 = time.time()
+    try:
+        result = _MCP_TOOLS[name][0](args)
+        text, err = json.dumps(result, default=str, separators=(",", ":"),
+                               ensure_ascii=False), False
+    except _McpToolError as exc:
+        text, err = str(exc), True
+    except Exception as exc:
+        log.warning("MCP: %s failed: %s", name, exc)
+        text, err = f"{name} failed: {exc}", True
+    log.info("MCP: %s %s in %.0f ms%s", name, json.dumps(args)[:200],
+             (time.time() - t0) * 1000, " (error)" if err else "")
+    return {"content": [{"type": "text", "text": text}], "isError": err}
+
+
+class _McpRpcError(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+def _mcp_handle(msg) -> "dict | None":
+    """One JSON-RPC message in, its reply out (None for a notification)."""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or "method" not in msg:
+        return {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None,
+                "error": {"code": -32600, "message": "Invalid request"}}
+    method, mid = msg["method"], msg.get("id")
+    params = msg.get("params") or {}
+    if "id" not in msg:
+        return None                                    # notifications need no reply
+    try:
+        if method == "initialize":
+            want = params.get("protocolVersion")
+            client = (params.get("clientInfo") or {}).get("name", "?")
+            log.info("MCP: %s connected (protocol %s)", client, want)
+            result = {"protocolVersion": want if want in _MCP_VERSIONS else _MCP_VERSIONS[0],
+                      "capabilities": {"tools": {"listChanged": False}},
+                      "serverInfo": {"name": "acbc-givenergy-dashboard",
+                                     "title": "ACBC GivEnergy Dashboard",
+                                     "version": APP_VERSION},
+                      "instructions": _MCP_INSTRUCTIONS}
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": _mcp_tool_list()}
+        elif method == "tools/call":
+            result = _mcp_call(params)
+        elif method in ("resources/list", "prompts/list"):
+            result = {method.split("/")[0]: []}
+        else:
+            raise _McpRpcError(-32601, f"Method not found: {method}")
+        return {"jsonrpc": "2.0", "id": mid, "result": result}
+    except _McpRpcError as exc:
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": exc.code, "message": exc.message}}
+
+
+def _mcp_error(status: int, message: str, code: int = -32000):
+    resp = make_response(jsonify({"jsonrpc": "2.0", "id": None,
+                                  "error": {"code": code, "message": message}}), status)
+    if status == 401:
+        resp.headers["WWW-Authenticate"] = 'Bearer realm="acbc-dashboard"'
+    return resp
+
+
+@app.route("/mcp", methods=["POST", "GET", "DELETE"])
+def mcp_endpoint():
+    if not MCP_ENABLED:
+        return jsonify({"ok": False, "error": "Not found"}), 404
+    if not _mcp_origin_ok(request.headers.get("Origin", ""), request.host):
+        log.warning("MCP: refused a browser request from %s", request.headers.get("Origin"))
+        return _mcp_error(403, "Origin not allowed")
+    if not _mcp_token_ok(request.headers.get("Authorization", "")):
+        log.warning("MCP: bad or missing token from %s", request.remote_addr)
+        return _mcp_error(401, "Missing or wrong access token")
+    if request.method != "POST":
+        # No server-to-client stream and no sessions to end.
+        resp = make_response("", 405)
+        resp.headers["Allow"] = "POST"
+        return resp
+    pv = request.headers.get("MCP-Protocol-Version")
+    if pv and pv not in _MCP_VERSIONS:
+        return _mcp_error(400, f"Unsupported MCP protocol version {pv}")
+    if not _mcp_rate_ok():
+        return _mcp_error(429, "Too many requests - slow down")
+    try:
+        msg = json.loads(request.get_data(cache=False) or b"")
+    except ValueError:
+        return _mcp_error(400, "Parse error", -32700)
+    if isinstance(msg, list):                          # 2025-03-26 batches
+        replies = [r for r in (_mcp_handle(m) for m in msg) if r is not None]
+        return (jsonify(replies), 200) if replies else ("", 202)
+    reply = _mcp_handle(msg)
+    if reply is None:
+        return "", 202
+    return jsonify(reply)
+
+
+@app.route("/api/mcp/token", methods=["POST"])
+def api_mcp_token():
+    """Make a new MCP access token (shown once) or revoke the current one."""
+    global MCP_TOKEN_HASH, MCP_ENABLED
+    if not _authorised():
+        return jsonify({"ok": False, "error": "Unauthorised"}), 401
+    revoke = (request.get_json(silent=True) or {}).get("action") == "revoke"
+    token = None if revoke else "acbc_" + secrets.token_urlsafe(32)
+    cfg = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
+    cfg.read(_CONFIG_PATH)
+    if not cfg.has_section("mcp"):
+        cfg.add_section("mcp")
+    MCP_TOKEN_HASH = _mcp_token_hash(token) if token else ""
+    cfg.set("mcp", "token_hash", MCP_TOKEN_HASH)
+    if revoke:
+        MCP_ENABLED = False
+        cfg.set("mcp", "enabled", "no")
+    with open(_CONFIG_PATH, "w") as f:
+        cfg.write(f)
+    _log_event("info", "AI assistant access token revoked" if revoke
+               else "New AI assistant access token made")
+    return jsonify({"ok": True, "token": token, "enabled": MCP_ENABLED})
 
 
 @app.after_request
