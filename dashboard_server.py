@@ -2899,6 +2899,8 @@ def _run_listen(st: dict):
                         _snap_done.set()
                         _snap_poll_reconnect = True
                         raise ConnectionError("reconnect after snapshot poll")
+                if _sock_read_reqs and _inverter_slave:
+                    _serve_sock_reads(s, _inverter_slave)
                 # Offline watchdog: no decodable frame for 30s.
                 # We poke every 10s so frames should arrive every ~10s.
                 # 30s = 3x poke interval -- enough margin, fast enough recovery.
@@ -4216,6 +4218,46 @@ _snap_done           = threading.Event()   # listen loop sets when complete
 _snap_hr_data        = None               # list of raw HR values, written by listen loop
 _snap_poll_reconnect = False              # True when listen socket was closed for a poll snapshot
 
+# General read requests served on the listen socket (the drift check uses it).
+# Each is {"ranges": [(base, count), ...], "done": Event, "vals": {}, "error": str|None}.
+# Unlike the QA snapshot there is no poll fallback: a failure just reports back,
+# so a background check can never close and disturb the live stream.
+_sock_read_reqs: list = []
+_sock_read_lock = threading.Lock()
+
+
+def _listen_socket_read(ranges, timeout: float = 20.0) -> dict:
+    """Read HR ranges through the listen loop's own connection. Returns
+    {reg: value}. Raises TimeoutError / RuntimeError when it can't be served."""
+    req = {"ranges": list(ranges), "done": threading.Event(), "vals": {}, "error": None}
+    with _sock_read_lock:
+        _sock_read_reqs.append(req)
+    if not req["done"].wait(timeout):
+        with _sock_read_lock:
+            if req in _sock_read_reqs:
+                _sock_read_reqs.remove(req)
+        raise TimeoutError("listen loop did not serve the read")
+    if req["error"]:
+        raise RuntimeError(req["error"])
+    return req["vals"]
+
+
+def _serve_sock_reads(s, slave) -> None:
+    """Called from the listen loop (the socket owner) to answer pending reads."""
+    while True:
+        with _sock_read_lock:
+            if not _sock_read_reqs:
+                return
+            req = _sock_read_reqs.pop(0)
+        try:
+            for base, count in req["ranges"]:
+                vals = _hr_read_on_socket(s, slave, base, count, timeout=5.0)
+                for i, v in enumerate(vals):
+                    req["vals"][base + i] = v
+        except Exception as exc:
+            req["error"] = f"listen-socket read failed: {exc}"
+        req["done"].set()
+
 
 def _sched_task_active() -> bool:
     """True when the scheduler has a live charge or export task applied."""
@@ -4704,11 +4746,20 @@ def _sched_drift_check():
     slave = _inverter_slave if _inverter_slave else 0x11
     drifted = []
     try:
-        for base, count in _group_regs(snap.keys()):
-            vals = _hr_read(slave, base, count, timeout=3.0)
-            for i, reg in enumerate(range(base, base + count)):
-                if reg in snap and i < len(vals) and vals[i] != snap[reg]:
-                    drifted.append((reg, snap[reg], vals[i]))
+        ranges = _group_regs(snap.keys())
+        if _active_mode == "listen":
+            # The dongle is effectively single-client: a second connection opened
+            # while the live feed holds it timed out on about half the checks
+            # (3-4 Dec 2026). Ask the listen loop to read on its own socket.
+            got = _listen_socket_read(ranges)
+        else:
+            got = {}
+            for base, count in ranges:
+                for i, v in enumerate(_hr_read(slave, base, count, timeout=3.0)):
+                    got[base + i] = v
+        for reg, want in snap.items():
+            if reg in got and got[reg] != want:
+                drifted.append((reg, want, got[reg]))
     except Exception as exc:
         log.warning("Scheduler drift check read failed: %s", exc)
         return
@@ -4721,6 +4772,8 @@ def _sched_drift_check():
         for reg, _exp, actual in drifted:
             _sched_applied_regs[reg] = actual
         _sched_applied_sig = None   # force re-apply on next 15 s tick
+    else:
+        log.debug("Scheduler drift check: %d register(s) match", len(snap))
 
 
 def _sched_drift_loop():

@@ -239,7 +239,8 @@ def test_compute_rejects_three_phase():
 
 _ORIG = {k: getattr(ds, k) for k in ("_hr_read", "_log_event", "_last_soc",
          "SCHEDULER_BASELINE_SOC_RESERVE", "SCHEDULER_ENABLED", "_detect_inverter",
-         "_log_control", "_inverter_profile")}
+         "_log_control", "_inverter_profile", "_active_mode",
+         "_listen_socket_read", "_hr_read_on_socket")}
 
 def _restore():
     for k, v in _ORIG.items():
@@ -357,6 +358,50 @@ def test_drift_makes_reapply_rewrite_the_register():
     assert ds._sched_applied_sig is None
     assert ds._sched_applied_regs[318] == 0     # so the delta sees 0 != 2 and re-sends
     _restore()
+
+
+def test_drift_reads_through_listen_socket_in_listen_mode():
+    """In listen mode the drift check must not open its own connection."""
+    _drift_setup({318: 2, 59: 1}, {318: 2, 59: 1}, {})
+    ds._active_mode = "listen"
+    def no_direct(*a, **k):
+        raise AssertionError("direct _hr_read used in listen mode")
+    ds._hr_read = no_direct
+    seen = []
+    def fake_sock_read(ranges, timeout=20.0):
+        seen.extend(ranges)
+        return {318: 0, 59: 1}
+    ds._listen_socket_read = fake_sock_read
+    ds._sched_drift_check()
+    assert (318, 1) in seen
+    assert ds._sched_applied_sig is None and ds._sched_applied_regs[318] == 0
+    _restore()
+
+def test_serve_sock_reads_answers_and_reports_errors():
+    calls = []
+    def fake_on_socket(sock, slave, base, count, timeout=5.0):
+        calls.append((slave, base, count))
+        if base == 999:
+            raise TimeoutError("nope")
+        return list(range(base, base + count))
+    ds._hr_read_on_socket = fake_on_socket
+    ok  = {"ranges": [(20, 2), (318, 1)], "done": ds.threading.Event(), "vals": {}, "error": None}
+    bad = {"ranges": [(999, 1)], "done": ds.threading.Event(), "vals": {}, "error": None}
+    ds._sock_read_reqs[:] = [ok, bad]
+    ds._serve_sock_reads(object(), 0x32)
+    assert ok["done"].is_set() and ok["vals"] == {20: 20, 21: 21, 318: 318}
+    assert bad["done"].is_set() and "nope" in bad["error"]
+    assert ds._sock_read_reqs == [] and calls[0][0] == 0x32
+    _restore()
+
+def test_listen_socket_read_times_out_and_withdraws():
+    ds._sock_read_reqs[:] = []
+    try:
+        ds._listen_socket_read([(27, 1)], timeout=0.05)
+        assert False, "should time out"
+    except TimeoutError:
+        pass
+    assert ds._sock_read_reqs == []
 
 
 def _run():
