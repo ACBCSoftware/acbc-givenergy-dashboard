@@ -210,6 +210,10 @@ select optgroup{background:#172035;color:#7fa8cc}
 /* Scheduler status: green when active, red when off (set from /api/data) */
 #sched-btn.sched-on{  color:#4ade80; opacity:.95 }
 #sched-btn.sched-off{ color:#f87171; opacity:.7 }
+#axle-badge{ font-size:.7rem; font-weight:600; color:#fbbf24; border:1px solid currentColor;
+  border-radius:9px; padding:0 .45em; margin-left:.35em; white-space:nowrap; vertical-align:middle }
+#axle-badge.axle-live{ color:#0b1220; background:#fbbf24; border-color:#fbbf24 }
+#axle-badge.axle-err{ color:#f87171 }
 
 /* ── Control panel ────────────────────────────── */
 #ctrl-panel{display:none;flex-direction:column;flex:1;min-height:0;overflow:hidden}
@@ -1056,6 +1060,7 @@ body.tiled #hist-series-row{flex-basis:100%}
         ACBC - GivEnergy Portal
         <span id="ctrl-btn" title="Inverter Control"><svg width="15" height="13" viewBox="0 0 15 13" fill="none" xmlns="http://www.w3.org/2000/svg"><line x1="1" y1="2" x2="14" y2="2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="4.5" cy="2" r="2" fill="currentColor"/><line x1="1" y1="6.5" x2="14" y2="6.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="10.5" cy="6.5" r="2" fill="currentColor"/><line x1="1" y1="11" x2="14" y2="11" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="6" cy="11" r="2" fill="currentColor"/></svg></span>
         <span id="sched-btn" title="Schedule"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="8" cy="8" r="6.3" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.4V8l2.5 1.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        <span id="axle-badge" hidden></span>
       </div>
       <!-- Self-powered and the quick actions share a row, lined up with the weather
            badge by _alignHdrRow(). The tiled layout moves #self-pwr into the Live tile. -->
@@ -1464,6 +1469,27 @@ body.tiled #hist-series-row{flex-basis:100%}
         <div class="sett-row"><label>Minimum charge SOC (%)</label><input id="s-pred-minsoc" type="number" min="4" max="100" placeholder="e.g. 20"></div>
         <div id="s-pred-status" style="font-size:.78rem;color:var(--muted);padding:4px 0 2px"></div>
         <div id="s-pred-demand" style="font-size:.78rem;color:var(--muted);padding:2px 0 4px"></div>
+      </div>
+      <div class="sett-section">
+        <div class="sett-heading">Axle Energy (grid events)</div>
+        <div class="sett-hint">For Axle's <span style="color:var(--text)">Self-Dispatch</span> mode: Axle pays for every kWh exported during its grid events, and the schedule does the exporting. Before an event it keeps or tops up enough charge, then exports at full power for the whole event. Needs the Schedule switched on.</div>
+        <div class="sett-hint" style="margin-top:6px">Get the token in your Axle account under <span style="color:var(--text)">Account &rsaquo; Settings &rsaquo; Home Assistant</span>.</div>
+        <div class="sett-row"><label>Enable</label>
+          <label class="sw"><input id="s-axle-enabled" type="checkbox"><span class="track"></span></label>
+        </div>
+        <div class="sett-row"><label>Token</label><input id="s-axle-token" type="password" autocomplete="off" placeholder="Paste token"></div>
+        <div class="sett-row"><label>Evening event floor (%)</label><input id="s-axle-minsoc" type="number" min="4" max="100" placeholder="20"></div>
+        <div class="sett-hint" style="opacity:.7">Events that start in the window below may export down to this level, because the overnight charge refills the battery soon after. Other events stop at the Schedule's reserve.</div>
+        <div class="sett-row"><label>Low-floor window</label><input id="s-axle-deepwin" type="text" placeholder="19:00-02:00"></div>
+        <div class="sett-row"><label>Highest pre-event charge (%)</label><input id="s-axle-maxsoc" type="number" min="4" max="100" placeholder="100"></div>
+        <div class="sett-row"><label>Never charge between</label><input id="s-axle-nocharge" type="text" placeholder="16:00-19:00"></div>
+        <div class="sett-hint" style="opacity:.7">Pre-event top-ups from the grid are never made in this window (your peak).</div>
+        <div class="tr-fetch-row">
+          <button class="ctrl-btn ctrl-btn-sm" id="s-axle-test" onclick="axleTest()">Test connection</button>
+          <span id="s-axle-status" class="tr-fetch-status"></span>
+        </div>
+        <div id="s-axle-next" style="font-size:.78rem;color:var(--muted);padding:4px 0 2px"></div>
+        <div id="s-axle-last" style="font-size:.78rem;color:var(--muted);padding:2px 0 4px"></div>
       </div>
       <div class="sett-section">
         <div class="sett-heading">Year in Review Projection</div>
@@ -2444,6 +2470,7 @@ function applyData(d) {
   }
   liveFlows = getFlows(d);
   setSchedIcon(d.scheduler_active);
+  setAxleBadge(d.axle);
   updateQuickActions(d);
   _alignHdrRow();
   if (d.solar_forecast_configured !== undefined) {
@@ -3441,6 +3468,33 @@ function setSchedIcon(active) {
   el.title = active ? 'Schedule (active)' : 'Schedule (off)';
 }
 
+// Axle Energy grid events: hidden unless Axle is configured. Shows the next
+// export event (time), "Axle now" during one, or a red note if the feed fails.
+function setAxleBadge(a) {
+  const el = $('axle-badge');
+  if (!el) return;
+  if (!a) { el.hidden = true; return; }
+  const ev = a.event, now = Date.now() / 1000;
+  const hm = t => new Date(t * 1000).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' });
+  const day = t => new Date(t * 1000).toLocaleDateString([], { weekday:'short' });
+  el.classList.remove('axle-live', 'axle-err');
+  if (ev && !ev.opted_out && now < ev.end) {
+    const live = now >= ev.start;
+    el.textContent = live ? 'Axle now' : 'Axle ' + hm(ev.start);
+    el.classList.toggle('axle-live', live);
+    el.title = `Axle ${ev.type} event ${day(ev.start)} ${hm(ev.start)}-${hm(ev.end)}` +
+               (live ? ' (running)' : '');
+    el.hidden = false;
+  } else if (a.status && a.status.startsWith('error')) {
+    el.textContent = 'Axle';
+    el.classList.add('axle-err');
+    el.title = 'Axle feed: ' + a.status;
+    el.hidden = false;
+  } else {
+    el.hidden = true;
+  }
+}
+
 function _daysText(mask) {
   if (mask === 127) return 'Every day';
   if (mask === 31)  return 'Weekdays';
@@ -4323,6 +4377,14 @@ async function loadSettings() {
     $('s-ef-ak').placeholder = _efSet;
     $('s-ef-sk').placeholder = _efSet;
     $('s-ef-status').textContent = s.ecoflow_enabled ? (s.ecoflow_status || '') : '';
+    $('s-axle-enabled').checked = !!s.axle_enabled;
+    $('s-axle-token').value = '';
+    $('s-axle-token').placeholder = s.axle_configured ? 'Token is set — paste new token to change' : 'Paste token';
+    $('s-axle-minsoc').value   = s.axle_min_soc ?? 20;
+    $('s-axle-maxsoc').value   = s.axle_max_soc ?? 100;
+    $('s-axle-deepwin').value  = s.axle_deep_floor_window || '19:00-02:00';
+    $('s-axle-nocharge').value = s.axle_no_charge_window || '16:00-19:00';
+    _axleShowState(s);
     $('s-sf-postcode').value = s.sf_postcode || '';
     $('s-sf-lat').value = s.sf_latitude      || '';
     $('s-sf-lon').value = s.sf_longitude     || '';
@@ -4457,6 +4519,47 @@ async function ecoflowTest() {
   }
 }
 
+function _axleShowState(s) {
+  const st = $('s-axle-status');
+  st.style.color = '';
+  st.textContent = !s.axle_enabled ? '' :
+    (s.axle_status === 'ok' ? '✓ Feed OK' : (s.axle_status || ''));
+  if (s.axle_status && s.axle_status.startsWith('error')) st.style.color = '#f87171';
+  $('s-axle-next').textContent = !s.axle_enabled ? '' :
+    (s.axle_event ? 'Next event: ' + s.axle_event + (s.axle_event_opted_out ? ' (opted out)' : '')
+                  : 'No event scheduled');
+  $('s-axle-last').textContent = s.axle_last_result || '';
+}
+
+// Check the Axle token by reading the event feed once. Saves a newly pasted
+// token first, like the EcoFlow test, so it is one step.
+async function axleTest() {
+  const st = $('s-axle-status');
+  st.style.color = ''; st.textContent = 'Checking…';
+  try {
+    const tok = $('s-axle-token').value.trim();
+    if (tok) {
+      const r0 = await fetch('/api/settings', {method:'POST', headers:_settHeaders(),
+        body: JSON.stringify({axle_token: tok})});
+      const j0 = await r0.json();
+      if (!j0.ok) { st.style.color = '#f87171'; st.textContent = j0.error || 'Could not save token'; return; }
+      $('s-axle-token').value = '';
+      $('s-axle-token').placeholder = 'Token is set — paste new token to change';
+    }
+    const r = await fetch('/api/axle/test', {method:'POST', headers:_settHeaders()});
+    const j = await r.json();
+    if (!j.ok) { st.style.color = '#f87171'; st.textContent = j.error || 'Failed'; return; }
+    st.style.color = '#4ade80';
+    st.textContent = '✓ Connected';
+    $('s-axle-next').textContent = j.event
+      ? 'Next event: ' + j.event + (j.opted_out ? ' (opted out)' : '')
+      : 'No event scheduled';
+  } catch(e) {
+    st.style.color = '#f87171';
+    st.textContent = 'Could not reach the dashboard';
+  }
+}
+
 // ── Solar breakdown ─────────────────────────────────────────────────────────
 // Reachable only when the EcoFlow integration is on. Shows the inverter's own
 // array and the plug-in system separately, because once they are added together
@@ -4567,6 +4670,12 @@ async function _doSaveSettings(msgEl) {
     ecoflow_access_key:   $('s-ef-ak').value.trim(),
     ecoflow_secret_key:   $('s-ef-sk').value.trim(),
     ecoflow_serial:       $('s-ef-sn').value.trim(),
+    axle_enabled:         $('s-axle-enabled').checked,
+    axle_token:           $('s-axle-token').value.trim(),
+    axle_min_soc:         parseInt($('s-axle-minsoc').value) || 20,
+    axle_max_soc:         parseInt($('s-axle-maxsoc').value) || 100,
+    axle_deep_floor_window: $('s-axle-deepwin').value.trim() || '19:00-02:00',
+    axle_no_charge_window:  $('s-axle-nocharge').value.trim() || '16:00-19:00',
     pred_battery_kwh:     parseFloat($('s-pred-kwh').value)        || 0,
     pred_pessimism_factor:parseFloat($('s-pred-pessimism').value)   || 0.85,
     pred_evening_reserve: parseFloat($('s-pred-reserve').value)     || 3.0,
@@ -4604,6 +4713,8 @@ async function _doSaveSettings(msgEl) {
       msgEl.textContent = '✓ Saved';
       $('s-wxkey').value = ''; $('s-newpw').value = ''; $('s-confirmpw').value = '';
       $('s-sf-apikey').value = '';
+      if ($('s-axle-token').value) $('s-axle-token').placeholder = 'Token is set — paste new token to change';
+      $('s-axle-token').value = '';
       $('s-wxkey').placeholder = _weatherConfigured ? 'Key is set — paste new key to change' : 'Paste API key';
       if (_weatherConfigured) pollWeather();
       _updateSfVisibility();

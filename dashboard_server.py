@@ -195,6 +195,36 @@ _SCHED_BASELINES   = ("eco", "storage")   # eco = discharge-on/grid-charge-off
 if SCHEDULER_BASELINE not in _SCHED_BASELINES:
     SCHEDULER_BASELINE = "eco"
 
+# ── Axle Energy (VPP grid events, Self-Dispatch mode) ─────────────────────────
+# Axle pays per kWh exported during its grid events. In Self-Dispatch mode it
+# sends the inverter nothing: the scheduler does the export. The token is the
+# one from Axle > Account > Settings > Home Assistant (a secret - config only).
+def _parse_window(raw: str) -> "tuple[str, str] | None":
+    """'HH:MM-HH:MM' -> ('HH:MM', 'HH:MM'), zero-padded; None if invalid or empty."""
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*", str(raw or ""))
+    if not m:
+        return None
+    h1, m1, h2, m2 = (int(x) for x in m.groups())
+    if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59 or (h1, m1) == (h2, m2):
+        return None
+    return f"{h1:02d}:{m1:02d}", f"{h2:02d}:{m2:02d}"
+
+def _axle_window(key: str, fallback: str) -> "tuple[str, str]":
+    return _parse_window(_cfg.get("axle", key, fallback=fallback)) or _parse_window(fallback)
+
+AXLE_ENABLED   = _cfg.getboolean("axle", "enabled", fallback=False)
+AXLE_TOKEN     = _cfg.get("axle", "token", fallback="").strip()
+AXLE_URL       = _cfg.get("axle", "url",
+                          fallback="https://api.axle.energy/vpp/home-assistant/event").strip()
+# Lowest SOC an event may export down to when it falls between the peak and the
+# next overnight charge (the battery is refilled within hours). Other events
+# stop at the normal scheduler reserve.
+AXLE_MIN_SOC   = max(4, min(100, _cfg.getint("axle", "min_soc", fallback=20)))
+# Highest SOC a pre-event charge may aim for (above the usual 95% ceiling).
+AXLE_MAX_SOC   = max(4, min(100, _cfg.getint("axle", "max_soc", fallback=100)))
+AXLE_DEEP_FLOOR_WINDOW = _axle_window("deep_floor_window", "19:00-02:00")
+AXLE_NO_CHARGE_WINDOW  = _axle_window("no_charge_window",  "16:00-19:00")
+
 # ── Quick Actions (1-hour manual charge / discharge buttons) ─────────────────
 # Buttons shown on the home page when enabled; each runs for up to 1 hour then
 # auto-reverts to the same baseline the scheduler uses.
@@ -4049,6 +4079,241 @@ def _sched_load_rules() -> list:
              "target_soc": r["target_soc"], "power_pct": r["power_pct"],
              "predictive": bool(r["predictive"])} for r in rows]
 
+# ── Axle event feed and planner ───────────────────────────────────────────────
+_axle_event: "dict | None" = None   # next/current event: start/end epoch, type, opted_out
+_axle_finished: list = []           # ended events waiting for their result line
+_axle_status   = "off"              # off | ok | error: ...
+_axle_last_ok  = 0.0
+_axle_last_result = ""              # last "Axle event finished ..." line, for Settings
+_axle_wake = threading.Event()      # set by Settings to poll straight away
+_AXLE_POLL_S, _AXLE_POLL_NEAR_S = 600, 60   # Axle's documented 10 min; 1 min near an event
+
+
+def _axle_parse(d: dict) -> "dict | None":
+    """Axle's Home Assistant feed: {start_time, end_time, import_export, opted_out,
+    updated_at}, all null when nothing is scheduled (seen 4 Dec 2026)."""
+    st, en = d.get("start_time"), d.get("end_time")
+    if not st or not en:
+        return None
+    def _ts(v):
+        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    start, end = _ts(st), _ts(en)
+    if end <= start:
+        return None
+    return {"start": start, "end": end,
+            "type": str(d.get("import_export") or "export").lower(),
+            "opted_out": bool(d.get("opted_out")),
+            "updated_at": d.get("updated_at")}
+
+
+def _axle_desc(ev: dict) -> str:
+    s, e = time.localtime(ev["start"]), time.localtime(ev["end"])
+    return f"{ev['type']} {time.strftime('%a %d %b %H:%M', s)}-{time.strftime('%H:%M', e)}"
+
+
+def _axle_update(new: "dict | None", now: float) -> None:
+    """Fold a successful feed read into _axle_event, logging changes."""
+    global _axle_event
+    old = _axle_event
+    if old and now >= old["end"]:
+        _axle_finished.append(old)          # ended: report its export later
+        old = _axle_event = None
+    if new is None:
+        if old and old["start"] <= now:
+            return                          # in progress: the feed may already move on
+        if old:
+            _log_event("info", f"Axle event cancelled: {_axle_desc(old)}")
+        _axle_event = None
+        return
+    key = ("start", "end", "type", "opted_out")
+    if old is None or any(old[k] != new[k] for k in key):
+        word = "announced" if old is None else "changed"
+        extra = " (opted out)" if new["opted_out"] else ""
+        _log_event("info", f"Axle event {word}: {_axle_desc(new)}{extra}")
+    _axle_event = new
+
+
+def _axle_fetch() -> dict:
+    req = urllib.request.Request(AXLE_URL, headers={
+        "Authorization": f"Bearer {AXLE_TOKEN}",
+        "Accept": "application/json",
+        "User-Agent": f"acbc-givenergy-dashboard/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _axle_export_kwh(start: float, end: float) -> "float | None":
+    """Grid export in [start, end) from the stored samples (held up to 120 s)."""
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT ts, grid_w, grid_exporting FROM snapshots WHERE ts>=? AND ts<? ORDER BY ts",
+            (int(start) - 120, int(end))).fetchall()
+    if not rows:
+        return None
+    kwh, prev = 0.0, None
+    for r in rows:
+        ts, gw, ge = r[0], r[1], r[2]
+        if prev is not None:
+            t0, t1 = max(prev[0], start), min(ts, end)
+            if t1 > t0 and ts - prev[0] <= 120 and prev[2]:
+                kwh += abs(prev[1] or 0) * (t1 - t0) / 3600.0 / 1000.0
+        prev = (ts, gw, ge)
+    return kwh
+
+
+def _axle_report_finished(now: float) -> None:
+    for ev in list(_axle_finished):
+        if now < ev["end"] + 300:            # let the last samples land
+            continue
+        _axle_finished.remove(ev)
+        if ev["type"] != "export" or ev["opted_out"]:
+            continue
+        try:
+            kwh = _axle_export_kwh(ev["start"], ev["end"])
+        except Exception as exc:
+            log.warning("Axle: export total failed: %s", exc)
+            kwh = None
+        global _axle_last_result
+        if kwh is None:
+            _axle_last_result = f"Axle event finished: {_axle_desc(ev)} - no data to total"
+        else:
+            _axle_last_result = (f"Axle event finished: {_axle_desc(ev)} - exported "
+                                 f"{kwh:.2f} kWh (about £{kwh:.2f} from Axle)")
+        _log_event("info", _axle_last_result)
+
+
+def _axle_loop():
+    """Poll Axle's event feed: every 10 minutes, every minute from 2 hours before
+    an event until it ends. A failed read keeps the last known event, so a feed
+    outage just before an event never cancels it."""
+    global _axle_status, _axle_last_ok
+    while True:
+        interval = _AXLE_POLL_S
+        try:
+            if AXLE_ENABLED and AXLE_TOKEN:
+                now = time.time()
+                try:
+                    _axle_update(_axle_parse(_axle_fetch()), now)
+                    _axle_status, _axle_last_ok = "ok", now
+                except urllib.error.HTTPError as exc:
+                    _axle_status = ("error: token rejected (HTTP 401)" if exc.code in (401, 403)
+                                    else f"error: HTTP {exc.code}")
+                    log.warning("Axle feed: %s", _axle_status)
+                except Exception as exc:
+                    _axle_status = f"error: {exc}"
+                    log.warning("Axle feed read failed: %s", exc)
+                _axle_report_finished(now)
+                ev = _axle_event
+                if ev and ev["start"] - 7200 <= now < ev["end"]:
+                    interval = _AXLE_POLL_NEAR_S
+            else:
+                _axle_status = "off" if not AXLE_ENABLED else "no token"
+        except Exception as exc:
+            log.error("Axle loop: %s", exc)
+        _axle_wake.wait(interval)      # Settings sets this to poll straight away
+        _axle_wake.clear()
+
+
+def _local_min(ts: float) -> int:
+    t = time.localtime(ts)
+    return t.tm_hour * 60 + t.tm_min
+
+
+def _next_window_start(window: "tuple[str, str]", now: float) -> float:
+    """Epoch of the next time the daily [start, end) window opens at or after now
+    (now itself if already inside)."""
+    a, b = window
+    if _block_contains(a, b, _local_min(now)):
+        return now
+    h, m = divmod(_hhmm_to_min(a), 60)
+    midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    for day in range(3):
+        cand = (midnight + timedelta(days=day)).replace(hour=h, minute=m).timestamp()
+        if cand > now:
+            return cand
+    return now + 3 * 86400
+
+
+def _charge_rule_starts_between(rules: list, now: float, until: float) -> bool:
+    """Does an enabled scheduler charge rule open between now and `until`?"""
+    t = now - now % 1800 + 1800
+    while t < until:
+        lt = time.localtime(t)
+        m = lt.tm_hour * 60 + lt.tm_min
+        for r in rules:
+            if (r.get("enabled", True) and r["action"] == "charge"
+                    and r["days_mask"] & (1 << lt.tm_wday)
+                    and _hhmm_to_min(r["start"]) == m):
+                return True
+        t += 1800
+    return False
+
+
+def _axle_plan(base: dict, ev: "dict | None", now: float, soc: "float | None",
+               rules: list, cap_kwh: "float | None") -> "dict | None":
+    """Pure: an override of the scheduler's desired state for an Axle export
+    event, or None to leave the normal schedule alone.
+
+    - During the event: export at full power down to the event floor. The floor is
+      AXLE_MIN_SOC when the event starts in the deep-floor window (after the peak,
+      before the overnight charge refills it), else the normal reserve.
+    - Before it (up to 24 h): make sure the battery holds `need` = floor + the
+      event's full-power energy. Raise an overnight charge's target; keep a peak
+      export from dipping below `need`; hold instead of Eco in the 6 h before;
+      and if still short, top up from the grid as late as possible - never inside
+      the no-charge window (the peak) and never when a scheduled charge comes
+      first."""
+    if not ev or ev["type"] != "export" or ev["opted_out"] or now >= ev["end"]:
+        return None
+    start, end = ev["start"], ev["end"]
+    deep = _block_contains(*AXLE_DEEP_FLOOR_WINDOW, _local_min(start))
+    floor = AXLE_MIN_SOC if deep else SCHEDULER_BASELINE_SOC_RESERVE
+    s_hhmm = time.strftime("%H:%M", time.localtime(start))
+    e_hhmm = time.strftime("%H:%M", time.localtime(end))
+    if start <= now:
+        return {"mode": "export", "stop_soc": floor, "power_pct": 50,
+                "slot_start": s_hhmm, "slot_end": e_hhmm, "axle": True}
+    until = start - now
+    if until > 24 * 3600 or not cap_kwh:
+        return None
+    dur_h = (end - start) / 3600.0
+    need = floor + dur_h * (MAX_DISCHARGE_W / 1000.0) / cap_kwh * 100.0
+    need = int(min(AXLE_MAX_SOC, math.ceil(need)))
+    mode = base.get("mode")
+    soon = until <= 6 * 3600
+    hold = {"mode": "hold", "axle": True}
+
+    if mode == "export":
+        stop = base.get("stop_soc") or 4
+        return {**base, "stop_soc": need, "axle": True} if stop < need else None
+    if mode == "charge":
+        tgt = base.get("target_soc") or 100
+        return {**base, "target_soc": need, "axle": True} if tgt < need else None
+
+    # hold / baseline
+    keep = hold if (mode == "baseline" and soon) else None
+    if soc is None or soc >= need:
+        return keep
+    # Charging must finish before the event or the no-charge window, whichever is first.
+    deadline = min(start, _next_window_start(AXLE_NO_CHARGE_WINDOW, now))
+    if deadline <= now:
+        return keep                          # inside the no-charge window
+    if _charge_rule_starts_between(rules, now, deadline):
+        return keep                          # the scheduled charge comes first
+    kw = max(0.5, MAX_CHARGE_W / 1000.0 * 0.95)
+    hours = (need - soc) / 100.0 * cap_kwh / kw
+    if now < deadline - hours * 3600 - 1800:
+        return keep                          # not yet: charge as late as possible
+    blk = now - now % 1800
+    return {"mode": "charge", "target_soc": need, "power_pct": 50,
+            "slot_start": time.strftime("%H:%M", time.localtime(blk)),
+            "slot_end": time.strftime("%H:%M", time.localtime(deadline)),
+            "axle": True}
+
+
 def _sched_floor(floor: int) -> int:
     """A reserve / stop level no higher than the battery's SOC right now. A reserve
     above the SOC makes the inverter trickle-charge from the grid towards it (~290 W
@@ -4680,6 +4945,8 @@ def _sched_apply(desired: dict) -> None:
                                     and not _limit_uses_ac_pair(_inverter_profile)
                                     and _limit_capacity_wh() is None)
         slave, writes, summary = _sched_compute_writes(desired)
+        if desired.get("axle"):
+            summary = "Axle event: " + summary
     except Exception as exc:
         _sched_last_status = f"error: {exc}"
         log.warning("Scheduler apply failed (will retry): %s", exc)
@@ -4799,7 +5066,17 @@ def _scheduler_loop():
             if SCHEDULER_ENABLED:
                 now = time.localtime()
                 block_min = ((now.tm_hour * 60 + now.tm_min) // 30) * 30
-                want = _sched_desired_state(_sched_load_rules(), now.tm_wday, block_min)
+                rules = _sched_load_rules()
+                want = _sched_desired_state(rules, now.tm_wday, block_min)
+                if AXLE_ENABLED:
+                    try:
+                        cap = _limit_capacity_wh()
+                        over = _axle_plan(want, _axle_event, time.time(), _last_soc,
+                                          rules, cap / 1000.0 if cap else None)
+                        if over:
+                            want = over
+                    except Exception as exc:
+                        log.error("Axle planner: %s", exc)
                 if time.time() < _sched_hold_until:
                     want = {"mode": "hold"}           # a timed hold asked for by voice
                 if _sched_limit_provisional and _limit_capacity_wh() is not None:
@@ -4845,6 +5122,12 @@ def api_data():
     data["scheduler_active"]      = SCHEDULER_ENABLED
     data["scheduler_status"]      = _sched_last_status
     data["scheduler_task_active"] = _sched_task_active()
+    if AXLE_ENABLED:
+        _ev = _axle_event
+        data["axle"] = {"status": _axle_status,
+                        "event": None if not _ev else {
+                            "start": int(_ev["start"]), "end": int(_ev["end"]),
+                            "type": _ev["type"], "opted_out": _ev["opted_out"]}}
     # Quick-action state (unauthenticated — just display flags and countdown)
     _now = time.time()
     _qc  = _quick_charge_until    > _now
@@ -5605,7 +5888,17 @@ def get_settings():
         "ecoflow_serial":     ECOFLOW_SERIAL,
         "ecoflow_configured": bool(ECOFLOW_ACCESS_KEY and ECOFLOW_SECRET_KEY),
         "ecoflow_status":     _ef_status,
-        # API keys are intentionally never returned to the browser
+        "axle_enabled":       AXLE_ENABLED,
+        "axle_configured":    bool(AXLE_TOKEN),
+        "axle_min_soc":       AXLE_MIN_SOC,
+        "axle_max_soc":       AXLE_MAX_SOC,
+        "axle_deep_floor_window": "-".join(AXLE_DEEP_FLOOR_WINDOW),
+        "axle_no_charge_window":  "-".join(AXLE_NO_CHARGE_WINDOW),
+        "axle_status":        _axle_status,
+        "axle_event":         _axle_desc(_axle_event) if _axle_event else None,
+        "axle_event_opted_out": bool(_axle_event and _axle_event["opted_out"]),
+        "axle_last_result":   _axle_last_result,
+        # API keys and tokens are intentionally never returned to the browser
     })
 
 @app.route("/api/settings", methods=["POST"])
@@ -5863,6 +6156,52 @@ def save_settings():
         ECOFLOW_ENABLED = want
         _set("ecoflow", "enabled", "yes" if want else "no")
 
+    # ── Axle Energy ───────────────────────────────────────────────────────────
+    global AXLE_ENABLED, AXLE_TOKEN, AXLE_MIN_SOC, AXLE_MAX_SOC
+    global AXLE_DEEP_FLOOR_WINDOW, AXLE_NO_CHARGE_WINDOW, _axle_event, _axle_status
+    _axle_touched = False
+    if "axle_token" in data:
+        tok = str(data["axle_token"]).strip()
+        if tok.lower().startswith("bearer "):
+            tok = tok[7:].strip()
+        if len(tok) > 4096 or (tok and not re.fullmatch(r"[A-Za-z0-9._\-]+", tok)):
+            return jsonify({"ok": False, "error": "That doesn't look like an Axle token"}), 400
+        if tok:                                    # blank = keep the existing token
+            AXLE_TOKEN = tok
+            _set("axle", "token", tok)
+            _axle_touched = True
+    for _ak, _aattr, _acfg in (("axle_min_soc", "AXLE_MIN_SOC", "min_soc"),
+                               ("axle_max_soc", "AXLE_MAX_SOC", "max_soc")):
+        if _ak in data:
+            try:
+                _av = max(4, min(100, int(data[_ak])))
+            except (ValueError, TypeError):
+                return jsonify({"ok": False, "error": f"{_ak} must be a whole number"}), 400
+            globals()[_aattr] = _av
+            _set("axle", _acfg, _av)
+    for _ak, _aattr, _acfg in (("axle_deep_floor_window", "AXLE_DEEP_FLOOR_WINDOW", "deep_floor_window"),
+                               ("axle_no_charge_window",  "AXLE_NO_CHARGE_WINDOW",  "no_charge_window")):
+        if _ak in data:
+            _w = _parse_window(data[_ak])
+            if not _w:
+                return jsonify({"ok": False, "error": f"{_ak.replace('axle_', '').replace('_', ' ')} "
+                                                     "must look like 19:00-02:00"}), 400
+            globals()[_aattr] = _w
+            _set("axle", _acfg, "-".join(_w))
+    if "axle_enabled" in data:
+        want = bool(data["axle_enabled"])
+        if want and not AXLE_TOKEN:
+            return jsonify({"ok": False, "error": "Paste your Axle token before turning Axle on"}), 400
+        if want != AXLE_ENABLED:
+            log.info("Axle %s from Settings", "enabled" if want else "disabled")
+            _axle_touched = True
+        AXLE_ENABLED = want
+        _set("axle", "enabled", "yes" if want else "no")
+        if not want:
+            _axle_event, _axle_status = None, "off"
+    if _axle_touched:
+        _axle_wake.set()                           # poll now, not in up to 10 min
+
     with open(_CONFIG_PATH, "w") as f:
         cfg.write(f)
     return jsonify({"ok": True,
@@ -5912,6 +6251,27 @@ def api_ecoflow_test():
     return jsonify({"ok": True, "devices": [
         {"sn": d.get("sn"), "name": d.get("deviceName") or "(unnamed)",
          "online": d.get("online") in (1, True)} for d in devices]})
+
+
+@app.route("/api/axle/test", methods=["POST"])
+def api_axle_test():
+    """Read Axle's event feed once with the saved token. Read-only: it changes
+    nothing, and the token itself is never sent back."""
+    if not _authorised():
+        return jsonify({"ok": False, "error": "Unauthorised"}), 401
+    if not AXLE_TOKEN:
+        return jsonify({"ok": False, "error": "Paste your Axle token first"}), 400
+    try:
+        ev = _axle_parse(_axle_fetch())
+    except urllib.error.HTTPError as exc:
+        msg = ("Axle rejected the token - make a new one in Axle > Account > Settings > "
+               "Home Assistant" if exc.code in (401, 403) else f"Axle replied HTTP {exc.code}")
+        return jsonify({"ok": False, "error": msg}), 502
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Could not reach Axle: {exc}"}), 502
+    return jsonify({"ok": True,
+                    "event": _axle_desc(ev) if ev else None,
+                    "opted_out": bool(ev and ev["opted_out"])})
 
 
 @app.route("/api/ecoflow")
@@ -9291,6 +9651,7 @@ if __name__ == "__main__":
     # Scheduler block engine — inert until the master switch is enabled.
     threading.Thread(target=_scheduler_loop,    daemon=True).start()
     threading.Thread(target=_sched_drift_loop,  daemon=True).start()
+    threading.Thread(target=_axle_loop,         daemon=True).start()
 
     # Quick-action startup recovery: re-arm the in-memory timer or run housekeeping
     # if a quick action was active when the process last stopped.
