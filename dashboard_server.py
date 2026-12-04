@@ -9727,7 +9727,7 @@ def _mcp_live_status(_args: dict) -> dict:
         "battery": direction("battery_charging", "battery_discharging", "charging", "discharging"),
         "grid_w": d.get("grid_w"),
         "grid": direction("grid_importing", "grid_exporting", "importing", "exporting"),
-        "inverter_status": d.get("status"),
+        "inverter_status": _status_label(d["status"]) if d.get("status") is not None else None,
         "battery_temp_c": d.get("t_battery"),
         "inverter_temp_c": d.get("t_heatsink"),
         "today": {
@@ -9748,8 +9748,8 @@ def _mcp_live_status(_args: dict) -> dict:
     if _tariff_configured():
         out["today"].update({
             "currency_symbol": TARIFF_CURRENCY,
-            "import_cost_p": d.get("import_cost_p"),
-            "export_income_p": d.get("export_income_p"),
+            "import_cost_p": round(d.get("import_cost_p") or 0, 2),
+            "export_income_p": round(d.get("export_income_p") or 0, 2),
             "standing_charge_p": TARIFF_STANDING_P,
         })
         out["rate_now"] = {"import_p_per_kwh": round(_tariff_import_rate(now), 2),

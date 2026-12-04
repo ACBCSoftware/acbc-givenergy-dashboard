@@ -224,12 +224,13 @@ def test_live_status(mcp):
     c, _ = mcp
     ds._cached = {"ok": True, "ts": time.time() - 5, "soc": 62, "solar_w": 0, "home_w": 450,
                   "battery_w": 450, "battery_discharging": True, "grid_w": 0,
-                  "solar_today": 1.2, "grid_in_today": 8.0, "import_cost_p": 120.0,
-                  "export_income_p": 0.0, "status": "Normal"}
+                  "solar_today": 1.2, "grid_in_today": 8.0, "import_cost_p": 120.0049123,
+                  "export_income_p": 0.015003, "status": "1"}
     err, d = call(c, "get_live_status")
     assert not err
     assert d["battery_soc_pct"] == 62 and d["battery"] == "discharging" and d["grid"] == "idle"
     assert d["today"]["grid_import_kwh"] == 8.0 and d["today"]["import_cost_p"] == 120.0
+    assert d["today"]["export_income_p"] == 0.02 and d["inverter_status"] == "Normal"
     assert d["rate_now"]["import_p_per_kwh"] == 30.0
     assert 4 <= d["data_age_s"] <= 7
 
