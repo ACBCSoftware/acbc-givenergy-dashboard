@@ -2852,9 +2852,12 @@ def _run_listen(st: dict):
         last_poke = 0.0
         last_proc = 0.0
         last_frame = time.time()
+        s = None
         try:
             s = socket.create_connection((INVERTER_IP, INVERTER_PORT), timeout=15)
-            s.settimeout(3)
+            # 1 s, not 3: reads and writes queued for this socket (#63) are
+            # served between recv calls, so this is how long they can wait.
+            s.settimeout(1)
             while True:
                 now = time.time()
                 # Trigger a fresh response every POLL_INTERVAL (and once at start)
@@ -2944,6 +2947,13 @@ def _run_listen(st: dict):
                 if now - last_frame > 30:
                     raise ConnectionError("no inverter data for 30s")
         except Exception as exc:
+            # Close the dead socket before reconnecting (#63). Left open, the
+            # dongle may still count it as its one client while we dial again.
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
             msg = str(exc)
             with _lock:
                 _error = msg
@@ -3034,8 +3044,9 @@ def _data_loop():
 
 # ── Inverter control — library-free raw-socket engine ─────────────────────────
 #
-# All HR reads and writes use a fresh short-lived TCP connection so they never
-# contend with the listen-loop socket.  CRC is slave-inclusive LSB-first (the
+# In poll mode HR reads and writes use a fresh short-lived TCP connection. In
+# listen mode they go through the listen loop's own socket (_hr_read_live,
+# _write_attempt), because the dongle is effectively single-client (#63).  CRC is slave-inclusive LSB-first (the
 # Gen3/AIO convention, and correct for slave 0x11 per the official spec).
 # The library (givenergy-modbus) is no longer used for control at all.
 
@@ -3096,6 +3107,26 @@ def _hr_read(slave: int, base: int, count: int, timeout: float = 5.0) -> list:
     finally:
         s.close()
     raise TimeoutError(f"HR read timeout: slave=0x{slave:02x} base={base} count={count}")
+
+
+def _hr_read_live(slave: int, base: int, count: int, timeout: float = 5.0,
+                  fallback: bool = True) -> list:
+    """HR read that doesn't open a second connection while the listen loop
+    holds the dongle (#63). In listen mode the read goes through the listen
+    loop's own socket. If that fails and `fallback` is set, it tries a fresh
+    connection, the old behaviour, which Gen1 needs because its listen socket
+    only answers HR 0-43. Background work passes fallback=False: a failed read
+    is reported and retried later, never turned into a second connection."""
+    if _active_mode == "listen":
+        try:
+            got = _listen_socket_read([(base, count)], timeout=max(timeout, 15.0))
+            return [got[base + i] for i in range(count)]
+        except Exception as exc:
+            if not fallback:
+                raise
+            log.info("HR %d-%d: listen-socket read failed (%s) - trying a direct read",
+                     base, base + count - 1, exc)
+    return _hr_read(slave, base, count, timeout=timeout)
 
 
 _HR_ON_SOCKET_CHUNK = 24   # Gen1 firmware rejects HR reads larger than ~22 registers on the
@@ -3160,100 +3191,199 @@ _DONGLE_BUSY_CODE  = 0x43  # GivEnergy Modbus exception: dongle handling another
 _WRITE_MAX_ATTEMPTS = 7    # 1 initial attempt + 6 retries (matches psylsph behaviour)
 
 
-def _hr_write(slave: int, reg: int, value: int, timeout: float = 5.0,
-              attempts: int = _WRITE_MAX_ATTEMPTS,
-              timeout_retries: int = 2) -> None:
-    """Write a single holding register.  Verifies the echo response.
-    Retries on exception code 67 (dongle busy) up to `attempts` times (default 7,
-    as the manual controls use). The scheduler passes attempts=1 to FAIL FAST: the
-    sustained busy-retry hammering is what disrupted the Gen2 listen stream, so it
-    aborts on busy and lets the 15s re-queue try again instead.
-    Retries on timeout up to `timeout_retries` times (default 2, 1.5 s wait) --
-    the first write in a sequence can catch the inverter in broadcast/listen mode,
-    and the dongle (effectively single-client, held by the live feed) sometimes
-    does not accept a new connection in time. A connection that cannot be opened
-    counts as a timeout too: nothing has been sent, and rewriting the same value
-    is harmless.
-    Stale echo frames (a previous write's confirmation re-emitted by the dongle)
-    are ignored; only the echo matching this reg/val confirms success.
-    Raises on timeout (no matching echo), dongle-busy exhaustion, or exhausted
-    retries."""
+def _hr_write_frame(slave: int, reg: int, value: int) -> bytes:
+    """The request frame for a single-register write (function 0x06)."""
     serial  = b"AB1234G567"
     padding = b"\x00" * 7 + b"\x08"
     inner   = bytes([slave, 0x06]) + reg.to_bytes(2, "big") + value.to_bytes(2, "big")
     crc     = _crc16(inner)
     payload = serial + padding + inner + crc
     length  = len(payload) + 2
-    frame   = b"\x59\x59\x00\x01" + length.to_bytes(2, "big") + b"\x01\x02" + payload
+    return b"\x59\x59\x00\x01" + length.to_bytes(2, "big") + b"\x01\x02" + payload
 
+
+def _scan_write_reply(buf: bytearray, reg: int, value: int):
+    """Pop frames from `buf`: 'ok' for the echo of this reg/value, 'busy' for
+    the dongle-busy exception, None if neither has arrived yet.
+    Stale echoes (a previous write's confirmation re-emitted by the dongle,
+    notably the AIO) are skipped, not taken as a failure."""
+    for f in _pop_data_frames(buf):
+        if len(f) < 29 or f[7] != 0x02:
+            continue
+        # Exception response: inner_func = request func | 0x80
+        if f[27] == 0x86 and f[28] == _DONGLE_BUSY_CODE:
+            return "busy"
+        if len(f) < 42 or f[27] != 0x06:
+            continue
+        echo_reg = (f[38] << 8) | f[39]
+        echo_val = (f[40] << 8) | f[41]
+        if echo_reg == reg and echo_val == value:
+            log.debug("HR write: reg=%d val=%d OK", reg, value)
+            return "ok"
+        log.debug("HR write: ignoring stale echo reg=%d val=%d "
+                  "(awaiting reg=%d val=%d)", echo_reg, echo_val, reg, value)
+    return None
+
+
+def _write_attempt_direct(frame: bytes, reg: int, value: int, timeout: float) -> str:
+    """One write on a fresh connection: 'ok', 'busy' or 'timeout'. A connection
+    that cannot be opened counts as a timeout: nothing has been sent."""
+    try:
+        s = socket.create_connection((INVERTER_IP, INVERTER_PORT), timeout=timeout)
+    except (socket.timeout, TimeoutError, ConnectionError) as exc:
+        # Used to escape the retry logic entirely, failing a manual control
+        # on its first attempt ("Control failed set_discharge_limit: timed out").
+        log.warning("HR write: could not connect to the inverter (%s)", exc)
+        return "timeout"
+    s.settimeout(timeout)
+    try:
+        s.sendall(frame)
+        buf = bytearray()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                chunk = s.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            got = _scan_write_reply(buf, reg, value)
+            if got:
+                return got
+    finally:
+        s.close()
+    return "timeout"
+
+
+def _hr_write_on_socket(s, frame: bytes, reg: int, value: int, timeout: float = 5.0) -> str:
+    """One write on the listen loop's own socket: 'ok', 'busy' or 'timeout'.
+    Runs on the listen thread (the socket owner); live-data frames that arrive
+    meanwhile are skipped, as in _hr_read_on_socket."""
+    orig_timeout = s.gettimeout()
+    s.settimeout(1.0)
+    try:
+        s.sendall(frame)
+        buf = bytearray()
+        t0  = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                chunk = s.recv(4096)
+            except socket.timeout:
+                continue
+            if not chunk:
+                raise ConnectionError("inverter connection closed")
+            buf.extend(chunk)
+            got = _scan_write_reply(buf, reg, value)
+            if got:
+                return got
+    finally:
+        s.settimeout(orig_timeout)
+    return "timeout"
+
+
+_SOCK_TAKE_SECS = 10.0   # how long a write waits for the listen loop to take it
+
+
+class _NotServed(Exception):
+    """The listen loop didn't pick the request up (reconnecting, or not running)."""
+
+
+def _listen_socket_write(frame: bytes, reg: int, value: int, timeout: float = 5.0) -> str:
+    """Post one write to the listen loop. Returns 'ok', 'busy' or 'timeout';
+    raises _NotServed if the loop never took it, so nothing was sent."""
+    req = {"write": (frame, reg, value, timeout), "taken": threading.Event(),
+           "done": threading.Event(), "result": None, "error": None}
+    with _sock_read_lock:
+        _sock_read_reqs.append(req)
+    if not req["taken"].wait(_SOCK_TAKE_SECS):
+        with _sock_read_lock:
+            if req in _sock_read_reqs:
+                _sock_read_reqs.remove(req)
+                raise _NotServed("listen loop did not take the write")
+        # Taken just as the wait ran out: it is being sent, so wait for it.
+    if not req["done"].wait(timeout + 5.0):
+        return "timeout"
+    if req["error"]:
+        log.info("HR write: listen-socket write reg=%d failed (%s)", reg, req["error"])
+        return "timeout"
+    return req["result"]
+
+
+# Writes on the live connection (#63). None = not known yet for this dongle,
+# True = an echo has come back on it, False = it only confirms writes on a
+# fresh connection (checked per run, after _SOCK_WRITE_MISS_LIMIT cases where
+# the live socket got no echo and a fresh connection did).
+_sock_writes_ok = None
+_sock_write_misses = 0
+_SOCK_WRITE_MISS_LIMIT = 2
+
+
+def _write_attempt(slave: int, frame: bytes, reg: int, value: int, timeout: float) -> str:
+    """One write attempt: on the listen loop's socket in listen mode, otherwise
+    (or where this dongle has shown it needs it) on a fresh connection."""
+    global _sock_writes_ok, _sock_write_misses
+    if _active_mode != "listen" or _sock_writes_ok is False:
+        return _write_attempt_direct(frame, reg, value, timeout)
+    try:
+        got = _listen_socket_write(frame, reg, value, timeout)
+    except _NotServed as exc:
+        log.info("HR write reg=%d: %s - using a direct connection", reg, exc)
+        return _write_attempt_direct(frame, reg, value, timeout)
+    if got == "ok":
+        _sock_writes_ok, _sock_write_misses = True, 0
+        return got
+    if got == "busy" or _sock_writes_ok:
+        return got
+    # No echo, and no write has been confirmed on the live connection yet.
+    # Some firmware may only answer writes on a fresh connection (Gen1 only
+    # answers HR 0-43 reads there), so try one before giving up on this try.
+    direct = _write_attempt_direct(frame, reg, value, timeout)
+    if direct == "ok":
+        _sock_write_misses += 1
+        if _sock_write_misses >= _SOCK_WRITE_MISS_LIMIT:
+            _sock_writes_ok = False
+            log.warning("HR writes get no reply on the live connection - "
+                        "using a separate connection for writes on this inverter")
+    return direct
+
+
+def _hr_write(slave: int, reg: int, value: int, timeout: float = 5.0,
+              attempts: int = _WRITE_MAX_ATTEMPTS,
+              timeout_retries: int = 2) -> None:
+    """Write a single holding register.  Verifies the echo response.
+    In listen mode the write goes over the listen loop's own connection (#63):
+    the dongle is effectively single-client, and a second connection beside
+    the live feed is what stops Gen 3 live data.
+    Retries on exception code 67 (dongle busy) up to `attempts` times (default 7,
+    as the manual controls use). The scheduler passes attempts=1 to FAIL FAST: the
+    sustained busy-retry hammering is what disrupted the Gen2 listen stream, so it
+    aborts on busy and lets the 15s re-queue try again instead.
+    Retries on timeout up to `timeout_retries` times (default 2, 1.5 s wait) --
+    the first write in a sequence can catch the inverter in broadcast/listen mode,
+    and the dongle sometimes does not accept a new connection in time.
+    Rewriting the same value is harmless.
+    Raises on timeout (no matching echo), dongle-busy exhaustion, or exhausted
+    retries."""
+    frame = _hr_write_frame(slave, reg, value)
     for t_try in range(timeout_retries + 1):
         if t_try:
             log.warning("HR write: timeout, retrying after 1.5 s "
                         "(slave=0x%02x reg=%d val=%d) ...", slave, reg, value)
             time.sleep(1.5)
-        timed_out = False
         for attempt in range(attempts):
             if attempt:
                 log.warning("HR write: dongle busy, retrying in 2s (attempt %d/%d) …",
                             attempt + 1, attempts)
                 time.sleep(2)
-            try:
-                s = socket.create_connection((INVERTER_IP, INVERTER_PORT), timeout=timeout)
-            except (socket.timeout, TimeoutError, ConnectionError) as exc:
-                # Used to escape the retry logic entirely, failing a manual control
-                # on its first attempt ("Control failed set_discharge_limit: timed out").
-                log.warning("HR write: could not connect to the inverter (%s)", exc)
-                timed_out = True
-                break  # to the timeout retry below
-            s.settimeout(timeout)
-            try:
-                s.sendall(frame)
-                buf = bytearray()
-                deadline = time.time() + timeout
-                busy = False
-                while time.time() < deadline:
-                    try:
-                        chunk = s.recv(4096)
-                    except socket.timeout:
-                        break
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    for f in _pop_data_frames(buf):
-                        if len(f) < 29 or f[7] != 0x02:
-                            continue
-                        # Exception response: inner_func = request func | 0x80
-                        if f[27] == 0x86 and f[28] == _DONGLE_BUSY_CODE:
-                            busy = True
-                            break
-                        if len(f) < 42 or f[27] != 0x06:
-                            continue
-                        echo_reg = (f[38] << 8) | f[39]
-                        echo_val = (f[40] << 8) | f[41]
-                        if echo_reg == reg and echo_val == value:
-                            log.debug("HR write: reg=%d val=%d OK", reg, value)
-                            return  # success
-                        # Stale echo: some dongles (notably the AIO) keep
-                        # re-emitting confirmation frames for earlier writes in a
-                        # batch.  Opening a fresh socket for the next write can
-                        # therefore read a leftover echo from a previous register.
-                        # Skip it and keep reading for OUR echo within the deadline
-                        # rather than failing the (already-successful) write.
-                        log.debug("HR write: ignoring stale echo reg=%d val=%d "
-                                  "(awaiting reg=%d val=%d)", echo_reg, echo_val, reg, value)
-                        continue
-                    if busy:
-                        break
-            finally:
-                s.close()
-            if not busy:
-                timed_out = True
-                break  # exit busy-retry loop; let t_try handle the timeout
+            got = _write_attempt(slave, frame, reg, value, timeout)
+            if got == "ok":
+                return
+            if got != "busy":
+                break   # timeout: to the timeout retry
         else:
             raise OSError(f"HR write: dongle still busy after {attempts} attempt(s) "
                           f"(reg={reg} val={value})")
-        if timed_out:
-            continue  # retry after brief pause
     raise TimeoutError(f"HR write timeout: slave=0x{slave:02x} reg={reg} val={value}")
 
 
@@ -3396,7 +3526,7 @@ def _classify_model(raw_dtc: int, arm_fw: int):
     return profile, model
 
 
-def _detect_inverter() -> tuple:
+def _detect_inverter(fresh: bool = True) -> tuple:
     """Return (slave, profile, model_name), detecting and caching on first call.
 
     Uses the listener's observed slave as a hint for which address to poll.
@@ -3404,6 +3534,10 @@ def _detect_inverter() -> tuple:
     frame yet, so the control page is immediately usable at startup.
     Failed detections ("unknown") are NOT cached — every call retries until
     a real model is identified, so the refresh button is always useful.
+
+    While the listen loop is running, the detection read goes through its
+    socket (#63). `fresh=False` (background callers) never falls back to a
+    second connection; a user action may, as it always could.
     """
     global _inverter_profile, _inverter_model
 
@@ -3413,45 +3547,53 @@ def _detect_inverter() -> tuple:
             slave = _inverter_slave if _inverter_slave else 0x11
             return slave, _inverter_profile, _inverter_model
 
-        # Choose slave: prefer the one the listener has already seen;
-        # fall back to 0x11 (the official inverter address for all generations).
-        slave = _inverter_slave if _inverter_slave else 0x11
+    # Choose slave: prefer the one the listener has already seen;
+    # fall back to 0x11 (the official inverter address for all generations).
+    slave = _inverter_slave if _inverter_slave else 0x11
 
-        # If the listen loop is active (_inverter_slave known), it will have
-        # already triggered _detect_on_socket() on its own socket. Wait up to
-        # 4 seconds for that to complete before falling back to a new connection.
-        # This avoids two concurrent TCP connections which confuse the dongle.
-        if _inverter_slave:
-            for _ in range(8):
-                if _inverter_profile:
-                    break
-                time.sleep(0.5)
+    # If the listen loop is active (_inverter_slave known), it will have
+    # already triggered _detect_on_socket() on its own socket. Wait up to
+    # 4 seconds for that to complete. The lock is not held while waiting:
+    # _detect_on_socket takes it on the listen thread.
+    if _inverter_slave:
+        for _ in range(8):
+            if _inverter_profile:
+                break
+            time.sleep(0.5)
 
-        if _inverter_profile:
-            # In-socket detection already populated cache — use it.
-            return slave, _inverter_profile, _inverter_model
+    if _inverter_profile:
+        # In-socket detection already populated cache — use it.
+        return slave, _inverter_profile, _inverter_model
 
-        # Listen loop not yet active or detection timed out — open a fresh
-        # short-lived connection (only safe at startup before listen loop runs).
-        try:
-            regs    = _hr_read(slave, 0, 22, timeout=5.0)
-            raw_dtc = regs[0]
-            arm_fw  = regs[21]
-            profile, model = _classify_model(raw_dtc, arm_fw)
-            log.warning(
-                "Inverter detected (fresh connection): "
-                "slave=0x%02x DTC=0x%04x ARM_fw=%d → %s (%s)",
-                slave, raw_dtc, arm_fw, model, profile)
-        except Exception as exc:
-            log.warning("Inverter detection failed: %s", exc)
-            profile, model = "unknown", "Detection failed"
+    try:
+        if _active_mode == "listen":
+            regs = _hr_read_live(slave, 0, 22, timeout=5.0, fallback=fresh)
+            how  = "listen socket"
+        else:
+            # Poll mode, or the listen loop isn't running yet: a fresh
+            # short-lived connection is safe here.
+            with _detect_lock:
+                regs = _hr_read(slave, 0, 22, timeout=5.0)
+            how  = "fresh connection"
+        raw_dtc = regs[0]
+        arm_fw  = regs[21]
+        profile, model = _classify_model(raw_dtc, arm_fw)
+        log.warning(
+            "Inverter detected (%s): "
+            "slave=0x%02x DTC=0x%04x ARM_fw=%d → %s (%s)",
+            how, slave, raw_dtc, arm_fw, model, profile)
+    except Exception as exc:
+        log.warning("Inverter detection failed: %s", exc)
+        profile, model = "unknown", "Detection failed"
 
-        # Only cache successful detections — failed ones stay empty so the
-        # next call (or refresh button press) retries automatically.
-        if profile != "unknown":
-            _inverter_profile = profile
-            _inverter_model   = model
-        return slave, profile, model
+    # Only cache successful detections — failed ones stay empty so the
+    # next call (or refresh button press) retries automatically.
+    if profile != "unknown":
+        with _detect_lock:
+            if not _inverter_profile or _inverter_profile == "unknown":
+                _inverter_profile = profile
+                _inverter_model   = model
+    return slave, profile, model
 
 
 # ── Register maps ─────────────────────────────────────────────────────────────
@@ -3648,16 +3790,15 @@ def _read_control_state() -> dict:
     # (confirmed from wire capture). Treat as 2-slot for HR reads.
 
     # ── Read holding registers ────────────────────────────────────────────────
-    # Retry up to 2 times with 2s backoff -- the dongle is single-client and
-    # a competing TCP connection from _hr_read can race with the listen loop,
-    # causing a timeout on the first attempt.  Waiting 2s gives the listen
-    # loop time to re-establish before we try again.
+    # In listen mode these go through the listen loop's socket (#63), with a
+    # direct read only if that fails. Retry up to 2 times with 2s backoff:
+    # a direct read can still race the listen loop on a single-client dongle.
     _HR_CTRL_RETRIES = 2
     _HR_CTRL_BACKOFF = 2.0
     for _attempt in range(_HR_CTRL_RETRIES + 1):
         try:
-            regs_0  = _hr_read(slave, 0,  60)   # HR  0-59
-            regs_60 = _hr_read(slave, 60, 60)   # HR 60-119
+            regs_0  = _hr_read_live(slave, 0,  60)   # HR  0-59
+            regs_60 = _hr_read_live(slave, 60, 60)   # HR 60-119
             # HR 55 is battery_capacity_ah and HR 35-40 are the inverter clock;
             # both are already in this block, so cache them here rather than
             # making either feature open its own socket.
@@ -3679,8 +3820,8 @@ def _read_control_state() -> dict:
 
     ac_limits = None   # HR 313/314 on AC-coupled: a second, inverter-side cap
     if profile == "single_phase_extended":
-        regs_240 = _hr_read(slave, 240, 60)   # HR 240-299
-        regs_313 = _hr_read(slave, 313, 2)    # HR 313-314: AIO charge/discharge power limits (0-100%)
+        regs_240 = _hr_read_live(slave, 240, 60)   # HR 240-299
+        regs_313 = _hr_read_live(slave, 313, 2)    # HR 313-314: AIO charge/discharge power limits (0-100%)
         def hr_ext(n):
             if 240 <= n < 300: return regs_240[n - 240]
             return hr(n)
@@ -3693,14 +3834,14 @@ def _read_control_state() -> dict:
             # set elsewhere (GE app, Octopus) would make our limit look ignored.
             # Informational only: a failed read must not break the control page.
             try:
-                ac_limits = _hr_read(slave, 313, 2)
+                ac_limits = _hr_read_live(slave, 313, 2)
             except Exception as exc:
                 log.debug("Control: HR 313-314 read failed (%s) - inverter limits not shown", exc)
 
     eps_enabled = None   # None = not supported here, or the read failed
     if model in _EPS_MODELS:
         try:
-            eps_enabled = bool(_hr_read(slave, _HR_ENABLE_EPS, 1)[0])
+            eps_enabled = bool(_hr_read_live(slave, _HR_ENABLE_EPS, 1)[0])
         except Exception as exc:
             log.debug("Control: HR 317 (EPS) read failed (%s) - shown as unknown", exc)
 
@@ -3715,7 +3856,7 @@ def _read_control_state() -> dict:
         regs_1100 = None
         for _attempt in range(_AIO_READ_ATTEMPTS):
             try:
-                regs_1100 = _hr_read(slave, 1100, 22, timeout=3.0)   # HR 1100-1121
+                regs_1100 = _hr_read_live(slave, 1100, 22, timeout=3.0)   # HR 1100-1121
                 break
             except Exception as exc:
                 if _attempt < _AIO_READ_ATTEMPTS - 1:
@@ -4498,10 +4639,13 @@ _sock_read_reqs: list = []
 _sock_read_lock = threading.Lock()
 
 
-def _listen_socket_read(ranges, timeout: float = 20.0) -> dict:
+def _listen_socket_read(ranges, timeout: float = 20.0, partial: bool = False) -> dict:
     """Read HR ranges through the listen loop's own connection. Returns
-    {reg: value}. Raises TimeoutError / RuntimeError when it can't be served."""
-    req = {"ranges": list(ranges), "done": threading.Event(), "vals": {}, "error": None}
+    {reg: value}. Raises TimeoutError / RuntimeError when it can't be served.
+    With `partial`, a range that fails is left out of the result and the rest
+    still count; it only raises when every range failed."""
+    req = {"ranges": list(ranges), "done": threading.Event(), "vals": {}, "error": None,
+           "partial": partial}
     with _sock_read_lock:
         _sock_read_reqs.append(req)
     if not req["done"].wait(timeout):
@@ -4515,19 +4659,35 @@ def _listen_socket_read(ranges, timeout: float = 20.0) -> dict:
 
 
 def _serve_sock_reads(s, slave) -> None:
-    """Called from the listen loop (the socket owner) to answer pending reads."""
+    """Called from the listen loop (the socket owner) to answer pending reads
+    and writes, in the order they were queued."""
     while True:
         with _sock_read_lock:
             if not _sock_read_reqs:
                 return
             req = _sock_read_reqs.pop(0)
-        try:
-            for base, count in req["ranges"]:
+            if req.get("taken"):
+                req["taken"].set()
+        if "write" in req:
+            try:
+                req["result"] = _hr_write_on_socket(s, *req["write"])
+            except Exception as exc:
+                req["error"] = f"listen-socket write failed: {exc}"
+            req["done"].set()
+            continue
+        failed = []
+        for base, count in req["ranges"]:
+            try:
                 vals = _hr_read_on_socket(s, slave, base, count, timeout=5.0)
-                for i, v in enumerate(vals):
-                    req["vals"][base + i] = v
-        except Exception as exc:
-            req["error"] = f"listen-socket read failed: {exc}"
+            except Exception as exc:
+                failed.append(f"HR {base}+{count}: {exc}")
+                if not req.get("partial"):
+                    break
+                continue
+            for i, v in enumerate(vals):
+                req["vals"][base + i] = v
+        if failed and (not req.get("partial") or not req["vals"]):
+            req["error"] = "listen-socket read failed: " + "; ".join(failed)
         req["done"].set()
 
 
@@ -4583,7 +4743,7 @@ def _qa_find_free_discharge_slot(slave: int, profile: str, snap_raw) -> tuple:
         s2_free = (snap_raw[s2_hr - snap_base] == 0 and snap_raw[e2_hr - snap_base] == 0)
     else:
         try:
-            r = _hr_read(slave, 2, s2_hr, timeout=3.0)
+            r = _hr_read_live(slave, s2_hr, 2, timeout=3.0)   # HR 44-45
             s2_free = len(r) >= 2 and r[0] == 0 and r[1] == 0
         except Exception:
             s2_free = False
@@ -4592,7 +4752,7 @@ def _qa_find_free_discharge_slot(slave: int, profile: str, snap_raw) -> tuple:
 
     # Check slots 3-10 (HR 276-298) in one read.
     try:
-        ext = _hr_read(slave, 23, 276, timeout=3.0)
+        ext = _hr_read_live(slave, 276, 23, timeout=3.0)   # HR 276-298
         for idx in range(2, len(_DISCHARGE_SLOT_HR)):
             s_hr, e_hr = _DISCHARGE_SLOT_HR[idx]
             if ext[s_hr - 276] == 0 and ext[e_hr - 276] == 0:
@@ -4612,7 +4772,7 @@ def _qa_find_free_charge_slot(slave: int, profile: str) -> tuple:
 
     # Read extended charge slots 2-10 (HR 243-268) in one read.
     try:
-        ext = _hr_read(slave, 26, 243, timeout=3.0)
+        ext = _hr_read_live(slave, 243, 26, timeout=3.0)   # HR 243-268
         for idx in range(1, len(slot_hrs)):
             s_hr, e_hr = slot_hrs[idx]
             if ext[s_hr - 243] == 0 and ext[e_hr - 243] == 0:
@@ -4675,7 +4835,7 @@ def _quick_action_do(action: str):
     aio_limits = None
     if profile == "single_phase_extended":
         try:
-            aio_limits = _hr_read(slave, 313, 2)
+            aio_limits = _hr_read_live(slave, 313, 2)
         except Exception as exc:
             log.warning("Quick action: HR 313-314 read failed (%s) -- will restore to 100%%", exc)
             aio_limits = [100, 100]
@@ -4853,7 +5013,7 @@ def _quick_action_revert(state: dict = None, trigger: str = "auto"):
                 ok_count += 1
                 # Read back to confirm the value actually landed (catches silent cloud overrides)
                 try:
-                    readback = _hr_read(slave, reg, 1, timeout=3.0)
+                    readback = _hr_read_live(slave, reg, 1, timeout=3.0)
                     if readback[0] != val:
                         verify_fail_count += 1
                         log.warning("Quick action revert: HR%d verify failed "
@@ -5680,7 +5840,7 @@ def _report_capacity_mismatch(detected: float) -> None:
 # Correct above 30s: the scheduler works on a 30-minute grid, so a minute of
 # drift delays a slot noticeably and several minutes can miss it entirely.
 _CLOCK_CORRECT_SECS  = 30
-_CLOCK_CHECK_SECS    = 6 * 3600   # opens a second socket, so be sparing
+_CLOCK_CHECK_SECS    = 6 * 3600   # a second socket in poll mode, so be sparing
 _clock_cache = {"ts": 0.0, "drift": None, "inverter_time": None}
 
 
@@ -5729,7 +5889,25 @@ def _sync_inverter_clock(slave) -> None:
         _hr_write(slave, 35 + offset, value)
 
 
-_FACTS_RETRY_SECS = 1800   # inverter not identified yet - try again before long
+_FACTS_RETRY_SECS = 1800   # first retry after a failure; doubles up to _CLOCK_CHECK_SECS
+
+
+def _facts_backoff(failures: int) -> int:
+    """Wait after `failures` failed facts checks in a row: 30 min, 1 h, 2 h,
+    4 h, then the normal 6 h. A failing read must not come round faster (#63)."""
+    return min(_FACTS_RETRY_SECS * 2 ** max(failures - 1, 0), _CLOCK_CHECK_SECS)
+
+
+def _read_inverter_facts(slave: int) -> dict:
+    """HR 35-40 (clock) and HR 55 (battery capacity) as {reg: value}.
+    In listen mode through the listen loop's socket, never a second connection
+    (#63); the two ranges are read separately because Gen1 only answers HR 0-43
+    there, so the clock still comes back without the capacity."""
+    if _active_mode == "listen":
+        return _listen_socket_read([(35, 6), (55, 1)], partial=True)
+    # HR 35-55 in one read: 21 registers, under the 22 proven safe on Gen1.
+    regs = _hr_read(slave, 35, 21)
+    return {35 + i: v for i, v in enumerate(regs)}
 
 
 def _inverter_facts_loop():
@@ -5750,22 +5928,27 @@ def _inverter_facts_loop():
     """
     time.sleep(120)         # let startup, detection and the first poll settle
     announced_capacity = False
+    failures = 0
     while True:
         wait = _CLOCK_CHECK_SECS
         try:
-            slave, profile, model = _detect_inverter()
+            slave, profile, model = _detect_inverter(fresh=False)
             if profile == "unknown":
+                failures += 1
+                wait = _facts_backoff(failures)
                 log.info("Inverter facts: model not identified yet - retrying in %dm",
-                         _FACTS_RETRY_SECS // 60)
-                wait = _FACTS_RETRY_SECS
+                         wait // 60)
             else:
-                # HR 35-55 in one read: 35-40 is the clock, 55 is battery
-                # capacity. 21 registers, under the 22 proven safe on Gen1.
-                regs = _hr_read(slave, 35, 21)
+                got = _read_inverter_facts(slave)
+                failures = 0
 
                 # ── Battery capacity ──────────────────────────────────────
-                if profile in _BMS_SOC_PROFILES:
-                    _cache_battery_capacity_ah(regs[20])
+                if profile not in _BMS_SOC_PROFILES:
+                    log.debug("Battery capacity not read on profile %s", profile)
+                elif 55 not in got:
+                    log.info("Battery capacity: HR55 not readable on the live connection")
+                else:
+                    _cache_battery_capacity_ah(got[55])
                     kwh = _battery_capacity_kwh()
                     if kwh and not announced_capacity:
                         log.info("Battery capacity detected: %.1f kWh (%d Ah)",
@@ -5773,15 +5956,16 @@ def _inverter_facts_loop():
                         _report_capacity_mismatch(kwh)
                         announced_capacity = True
                     elif not kwh:
-                        log.info("Battery capacity: HR55 reads %s - not usable", regs[20])
-                else:
-                    log.debug("Battery capacity not read on profile %s", profile)
+                        log.info("Battery capacity: HR55 reads %s - not usable", got[55])
 
                 # ── Clock ─────────────────────────────────────────────────
-                _cache_clock_drift(regs[0:6])
-                drift = _clock_cache["drift"]
+                clock = [got[r] for r in range(35, 41)] if all(r in got for r in range(35, 41)) else None
+                drift = None
+                if clock is not None:
+                    _cache_clock_drift(clock)
+                    drift = _clock_cache["drift"]
                 if drift is None:
-                    log.info("Inverter clock unreadable (HR35-40 = %s)", list(regs[0:6]))
+                    log.info("Inverter clock unreadable (HR35-40 = %s)", clock)
                 elif not AUTO_CLOCK_SYNC:
                     log.info("Inverter clock drift %.0fs - auto-sync is off", drift)
                 elif datetime.now().year < 2026:
@@ -5798,8 +5982,9 @@ def _inverter_facts_loop():
                 else:
                     log.info("Inverter clock drift %.0fs - within tolerance", drift)
         except Exception as exc:
-            log.warning("Inverter facts check failed: %s", exc)
-            wait = _FACTS_RETRY_SECS
+            failures += 1
+            wait = _facts_backoff(failures)
+            log.warning("Inverter facts check failed: %s - next try in %dm", exc, wait // 60)
         time.sleep(wait)
 
 
