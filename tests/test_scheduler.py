@@ -404,6 +404,60 @@ def test_listen_socket_read_times_out_and_withdraws():
     assert ds._sock_read_reqs == []
 
 
+# ── Quick export restores the pause (live test 6 Dec 2026) ───────────────────
+
+def _qa_mocks(sock_read):
+    """Mock the inverter for _quick_action_do on an AC3.0 in listen mode."""
+    saved = {k: getattr(ds, k) for k in (
+        "_detect_inverter", "_writes_blocked_reason", "_hr_read", "_hr_write", "_active_mode",
+        "_listen_socket_read", "_snap_req", "_qa_save_state", "_limit_pct_to_reg",
+        "_sched_expected_regs", "_quick_action_snapshot")}
+    ds._detect_inverter = lambda: (0x32, "single_phase_ac_coupled", "AC Coupled Inverter")
+    ds._writes_blocked_reason = lambda model: None
+    ds._active_mode = "listen"
+    ds._limit_pct_to_reg = lambda direction, pct, profile: (112, 16)
+
+    def no_direct_read(*a, **k):
+        raise AssertionError("second connection opened to the dongle")
+    ds._hr_read = no_direct_read
+
+    class Snap:                        # the listen loop answering the snapshot request
+        def set(self):
+            ds._snap_hr_data = [4] * 97
+            ds._snap_done.set()
+    ds._snap_req = Snap()
+    writes, state = [], {}
+    ds._hr_write = lambda slave, reg, val, *a, **k: writes.append((reg, val))
+    ds._qa_save_state = lambda st: state.update(st)
+    ds._listen_socket_read = sock_read
+    return saved, writes, state
+
+
+def test_quick_export_reads_pause_on_listen_socket():
+    saved, writes, state = _qa_mocks(lambda ranges, timeout=20.0: {318: 2})
+    try:
+        ds._quick_action_do("discharge")
+    finally:
+        for k, v in saved.items():
+            setattr(ds, k, v)
+    assert writes[0] == (318, 0)                      # pause cleared before exporting
+    assert [318, 2] in [list(x) for x in state["restore_regs"]]   # put back as paused
+
+
+def test_quick_export_falls_back_to_schedule_pause():
+    def fails(ranges, timeout=20.0):
+        raise TimeoutError("listen loop did not serve the read")
+    saved, writes, state = _qa_mocks(fails)
+    ds._sched_expected_regs = {318: 2}
+    try:
+        ds._quick_action_do("discharge")
+    finally:
+        for k, v in saved.items():
+            setattr(ds, k, v)
+    assert writes[0] == (318, 0)
+    assert [318, 2] in [list(x) for x in state["restore_regs"]]   # the schedule's hold
+
+
 def _run():
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

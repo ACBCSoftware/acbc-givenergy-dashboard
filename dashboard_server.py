@@ -4381,9 +4381,9 @@ def _sched_compute_writes(desired: dict):
             kwh_str = f"{kwh:.1f} kWh" if kwh is not None else "forecast"
             demand = _compute_morning_demand_kwh()
             demand_src = f"{demand:.1f} kWh historical demand" if demand is not None else f"{PRED_EVENING_RESERVE:.1f} kWh fallback reserve"
-            summary = f"Predictive charge: {kwh_str} tomorrow -- {demand_src} → target {target}% at {pct}% power"
+            summary = f"Predictive charge: {kwh_str} tomorrow -- {demand_src} → target {target}% at {pct * 2}% power"
         else:
-            summary = f"Charge to {target}% at {pct}% power"
+            summary = f"Charge to {target}% at {pct * 2}% power"
 
     elif mode == "export":
         stop = _sched_floor(desired.get("stop_soc", 4))
@@ -4399,7 +4399,7 @@ def _sched_compute_writes(desired: dict):
               (_HR["BATTERY_SOC_RESERVE"],       stop),
               (_dchg_limit_reg,           _dchg_limit_val),
               (_HR["ENABLE_DISCHARGE"],             1)]
-        summary = f"Export at {pct}% power, stop at {stop}% SOC"
+        summary = f"Export at {pct * 2}% power, stop at {stop}% SOC"
 
     elif mode == "hold" and has_pause:
         # A real hold: Eco settings (so solar surplus still charges the battery)
@@ -4741,16 +4741,23 @@ def _quick_action_do(action: str):
             dchg_limit_restore = _snap(dchg_limit_reg, 50)   # 50 = 0.5C, full rate
         stop  = max(4, SCHEDULER_BASELINE_SOC_RESERVE)
         # A battery pause (a scheduler hold, or the cloud's Pause Battery) would
-        # block the discharge, so clear it first and put it back afterwards. If
-        # it can't be read, restore 0: a running scheduler re-pauses within one
-        # drift check (5 min) if its block is a hold.
+        # block the discharge, so clear it first and put it back afterwards.
+        # In listen mode the read goes through the listen loop's own socket: a
+        # second connection to the single-client dongle timed out on the live
+        # test (6 Dec 2026) and the hold was lost until the drift check. If it
+        # still can't be read, fall back to what the scheduler's block wants,
+        # then to 0 (a running scheduler re-pauses within one drift check).
         pause_writes, pause_restore = [], []
         if profile in _PAUSE_PROFILES:
             try:
-                pause_was = _hr_read(slave, _HR_BATTERY_PAUSE, 1)[0]
+                if _active_mode == "listen":
+                    pause_was = _listen_socket_read([(_HR_BATTERY_PAUSE, 1)])[_HR_BATTERY_PAUSE]
+                else:
+                    pause_was = _hr_read(slave, _HR_BATTERY_PAUSE, 1)[0]
             except Exception as exc:
-                log.warning("Quick action: HR 318 read failed (%s) -- will restore 0", exc)
-                pause_was = _PAUSE_OFF
+                pause_was = _sched_expected_regs.get(_HR_BATTERY_PAUSE, _PAUSE_OFF)
+                log.warning("Quick action: HR 318 read failed (%s) -- will restore %d "
+                            "(the schedule's value)", exc, pause_was)
             pause_writes  = [(_HR_BATTERY_PAUSE, _PAUSE_OFF)]
             pause_restore = [[_HR_BATTERY_PAUSE, pause_was]]
         writes = pause_writes + [
