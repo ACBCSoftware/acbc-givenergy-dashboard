@@ -716,6 +716,15 @@ input[type="color"].color-swatch{width:44px!important;height:34px!important;
 .sched-hint{font-size:.72rem;color:var(--muted);line-height:1.45;margin-top:6px}
 #sched-baseline{background:var(--bg-card);border:1px solid var(--border);color:var(--text);
   border-radius:8px;padding:6px 8px;font-size:.8rem}
+/* schedule profiles */
+#sched-prof-pick, #sched-prof-name{flex:1;min-width:0;background:var(--bg-card);border:1px solid var(--border);
+  color:var(--text);border-radius:8px;padding:7px 8px;font-size:.8rem}
+#sched-prof-status{font-size:.8rem;color:var(--text);margin:6px 0 8px}
+#sched-prof-status .muted{color:var(--muted)}
+.sched-prof-btns{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+#sched-prof-save-row{display:none;gap:6px;margin-top:8px;align-items:center}
+#sched-prof-save-row.open{display:flex}
+#sched-prof-msg{font-size:.75rem;margin-top:6px;min-height:0}
 /* master on/off switch */
 .sw{position:relative;display:inline-block;width:46px;height:26px}
 .sw input{opacity:0;width:0;height:0}
@@ -1962,6 +1971,26 @@ body.tiled #hist-series-row{flex-basis:100%}
             oninput="$('sched-reserve-val').textContent=this.value+'%'" onchange="_saveSchedConfig()">
         </div>
         <div class="sched-hint">When on, rules apply at each half-hour. Times with no rule fall back to the baseline mode. No inverter slots are modified — the scheduler sends the same commands as the manual controls. The SOC reserve is restored to the baseline value when no rule is active.</div>
+      </div>
+      <div class="ctrl-section" style="border-bottom:1px solid var(--border);padding-bottom:10px">
+        <div class="ctrl-heading">Profiles</div>
+        <div id="sched-prof-status"></div>
+        <div class="ctrl-row" id="sched-prof-pick-row">
+          <select id="sched-prof-pick"></select>
+          <button class="ctrl-btn ctrl-btn-sm amber" id="sched-prof-switch">Switch</button>
+        </div>
+        <div class="sched-prof-btns">
+          <button class="ctrl-btn ctrl-btn-sm" id="sched-prof-save">Save current as&#8230;</button>
+          <button class="ctrl-btn ctrl-btn-sm" id="sched-prof-del">Delete profile</button>
+          <button class="ctrl-btn ctrl-btn-sm" id="sched-prof-undo" style="display:none">Undo switch</button>
+        </div>
+        <div id="sched-prof-save-row">
+          <input id="sched-prof-name" maxlength="30" placeholder="Name, e.g. Summer" autocomplete="off">
+          <button class="ctrl-btn ctrl-btn-sm green" id="sched-prof-save-ok">Save</button>
+          <button class="ctrl-btn ctrl-btn-sm" id="sched-prof-save-cancel">Cancel</button>
+        </div>
+        <div id="sched-prof-msg"></div>
+        <div class="sched-hint">A profile stores every rule plus the baseline mode and reserve, so you can keep a summer and a winter schedule and switch between them. Switching doesn't turn the scheduler on or off.</div>
       </div>
       <div class="ctrl-section">
         <div class="ctrl-heading">Rules</div>
@@ -3560,6 +3589,7 @@ async function loadSchedules() {
     $('sched-reserve').value   = reserve;
     $('sched-reserve-val').textContent = reserve + '%';
     renderSchedules();
+    loadProfiles();
   } catch(e) {
     list.innerHTML = '<div id="sched-empty">Could not load schedule: ' + _esc(e.message) + '</div>';
   }
@@ -3761,6 +3791,7 @@ async function toggleRule(id, enabled) {
     body: JSON.stringify({ ...rl, enabled }) });
   rl.enabled = enabled;
   renderSchedules();
+  loadProfiles();
 }
 
 async function _saveSchedConfig() {
@@ -3771,7 +3802,123 @@ async function _saveSchedConfig() {
       baseline_soc_reserve: +$('sched-reserve').value,
     }) });
   setSchedIcon($('sched-master').checked);   // reflect immediately, don't wait for next poll
+  loadProfiles();
 }
+
+// ── Schedule profiles ─────────────────────────────────────────────────────────
+let _profState = { profiles: [], current: null, last_applied: null, undo: null };
+
+function _profMsg(txt, ok) {
+  const el = $('sched-prof-msg');
+  el.style.color = ok ? '#4ade80' : '#f87171';
+  el.textContent = txt || '';
+}
+
+async function _profCall(path, body) {
+  const r = await fetch('/api/schedules/profiles' + path, {
+    method: body ? 'POST' : 'GET', cache: 'no-store',
+    headers: body ? _schedHeaders() : {'X-Admin-Password': _adminPw},
+    body: body ? JSON.stringify(body) : undefined });
+  const d = await r.json().catch(() => ({ ok:false, error:'Unexpected reply (' + r.status + ')' }));
+  if (d.ok) { _profState = d; renderProfiles(); }
+  return d;
+}
+
+async function loadProfiles() {
+  try { await _profCall(''); }
+  catch(e) { $('sched-prof-status').textContent = 'Could not load profiles: ' + e.message; }
+}
+
+function _profDesc(p) {
+  const base = p.baseline === 'storage' ? 'Storage' : 'Eco';
+  return `${p.rules} rule${p.rules === 1 ? '' : 's'}, ${base} baseline, reserve ${p.baseline_soc_reserve}%`;
+}
+
+function renderProfiles() {
+  const s = _profState, profs = s.profiles || [];
+  const st = $('sched-prof-status');
+  if (s.current) {
+    st.innerHTML = 'In use: <b>' + _esc(s.current) + '</b>';
+  } else if (s.last_applied) {
+    st.innerHTML = 'In use: <b>' + _esc(s.last_applied) + '</b> <span class="muted">(changed since, not saved)</span>';
+  } else if (profs.length) {
+    st.innerHTML = '<span class="muted">The current schedule isn\'t saved as a profile.</span>';
+  } else {
+    st.innerHTML = '<span class="muted">No profiles yet. Save the current schedule to make your first one.</span>';
+  }
+  const pick = $('sched-prof-pick'), keep = pick.value;
+  pick.innerHTML = profs.map(p =>
+    `<option value="${_esc(p.name)}">${_esc(p.name)} (${_esc(_profDesc(p))})</option>`).join('');
+  const others = profs.filter(p => p.name !== s.current);
+  if (keep !== s.current && profs.some(p => p.name === keep)) pick.value = keep;
+  else if (others.length) pick.value = others[0].name;
+  $('sched-prof-pick-row').style.display = profs.length ? '' : 'none';
+  $('sched-prof-del').style.display = profs.length ? '' : 'none';
+  $('sched-prof-undo').style.display = s.undo ? '' : 'none';
+  if (s.undo) $('sched-prof-undo').textContent = 'Undo switch to ' + s.undo.to;
+}
+
+function _profSwitch() {
+  const name = $('sched-prof-pick').value;
+  const p = (_profState.profiles || []).find(x => x.name === name);
+  if (!p) return;
+  if (name === _profState.current) { _profMsg(name + ' is already in use.', true); return; }
+  let msg = `Switch to "${name}"? Its ${_profDesc(p)} replace the current schedule.`;
+  if (!_profState.current) msg += ' The current schedule isn\'t saved as a profile, but you can undo the switch.';
+  _showConfirm(msg, async () => {
+    const d = await _profCall('/apply', { name });
+    _profMsg(d.ok ? 'Switched to ' + name + '.' : (d.error || 'Could not switch.'), d.ok);
+    if (d.ok) loadSchedules();
+  });
+}
+
+function _profSaveOpen(open) {
+  $('sched-prof-save-row').classList.toggle('open', open);
+  if (open) {
+    $('sched-prof-name').value = _profState.current || _profState.last_applied || '';
+    $('sched-prof-name').focus();
+  }
+}
+
+async function _profSave() {
+  const name = $('sched-prof-name').value.trim();
+  if (!name) { _profMsg('Give the profile a name.', false); return; }
+  const exists = (_profState.profiles || []).find(p => p.name.toLowerCase() === name.toLowerCase());
+  const go = async () => {
+    const d = await _profCall('', { name, overwrite: !!exists });
+    _profMsg(d.ok ? 'Saved the current schedule as ' + name + '.' : (d.error || 'Could not save.'), d.ok);
+    if (d.ok) _profSaveOpen(false);
+  };
+  if (exists) _showConfirm(`Replace the saved "${exists.name}" profile with the current schedule?`, go);
+  else go();
+}
+
+function _profDelete() {
+  const name = $('sched-prof-pick').value;
+  if (!name) return;
+  _showConfirm(`Delete the "${name}" profile? The schedule in use doesn't change.`, async () => {
+    const d = await _profCall('/delete', { name });
+    _profMsg(d.ok ? 'Deleted ' + name + '.' : (d.error || 'Could not delete.'), d.ok);
+  });
+}
+
+function _profUndo() {
+  const u = _profState.undo;
+  if (!u) return;
+  _showConfirm(`Undo the switch to "${u.to}" and put back the schedule from before it?`, async () => {
+    const d = await _profCall('/undo', {});
+    _profMsg(d.ok ? 'Put back ' + d.message + '.' : (d.error || 'Could not undo.'), d.ok);
+    if (d.ok) loadSchedules();
+  });
+}
+
+$('sched-prof-switch').addEventListener('click', _profSwitch);
+$('sched-prof-save').addEventListener('click', () => _profSaveOpen(!$('sched-prof-save-row').classList.contains('open')));
+$('sched-prof-save-ok').addEventListener('click', _profSave);
+$('sched-prof-save-cancel').addEventListener('click', () => _profSaveOpen(false));
+$('sched-prof-name').addEventListener('keydown', e => { if (e.key === 'Enter') _profSave(); });
+$('sched-prof-del').addEventListener('click', _profDelete);
+$('sched-prof-undo').addEventListener('click', _profUndo);
 
 $('sched-back').addEventListener('click', () => showView('live'));
 $('sched-add').addEventListener('click', () => openEditor(null));

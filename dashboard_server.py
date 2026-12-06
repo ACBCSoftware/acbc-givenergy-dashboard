@@ -5468,6 +5468,209 @@ def delete_schedule(rid):
         conn.commit()
     return jsonify({"ok": True})
 
+# -- Schedule profiles (v3.6) ------------------------------------------------------
+# A profile is a named copy of the whole schedule: every rule plus the baseline mode
+# and reserve. The master on/off switch is not part of a profile, so switching never
+# turns the scheduler on or off. Profiles live in a JSON file beside the database.
+_PROFILES_PATH = _DATA_DIR / "schedule_profiles.json"
+_PROFILE_UNDO_PATH = _DATA_DIR / "schedule_profile_undo.json"
+_PROFILE_MAX = 8
+_PROFILE_NAME_MAX = 30
+_profile_lock = threading.Lock()
+_PROFILE_RULE_KEYS = ("enabled", "action", "start", "end", "days_mask",
+                      "target_soc", "power_pct", "predictive")
+
+
+class _ProfileError(Exception):
+    pass
+
+
+def _profiles_load() -> dict:
+    try:
+        d = json.loads(_PROFILES_PATH.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and isinstance(d.get("profiles"), dict):
+            return d
+    except (OSError, ValueError):
+        pass
+    return {"profiles": {}, "last_applied": None}
+
+
+def _profiles_save(d: dict) -> None:
+    tmp = _PROFILES_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
+    os.replace(tmp, _PROFILES_PATH)
+
+
+def _profile_clean_name(name) -> str:
+    name = " ".join(str(name or "").split())
+    if not name:
+        raise _ProfileError("Give the profile a name")
+    if len(name) > _PROFILE_NAME_MAX:
+        raise _ProfileError(f"Keep the name to {_PROFILE_NAME_MAX} characters")
+    return name
+
+
+def _profile_find(profiles: dict, name: str):
+    """The stored key for `name`, matched without regard to case."""
+    low = name.lower()
+    return next((k for k in profiles if k.lower() == low), None)
+
+
+def _profile_current() -> dict:
+    """The live schedule in profile form."""
+    rules = [{k: r[k] for k in _PROFILE_RULE_KEYS} for r in _mcp_all_rules()]
+    return {"rules": rules,
+            "settings": {"baseline": SCHEDULER_BASELINE,
+                         "baseline_soc_reserve": SCHEDULER_BASELINE_SOC_RESERVE}}
+
+
+def _profile_sig(prof: dict) -> tuple:
+    rules = sorted(tuple(r.get(k) for k in _PROFILE_RULE_KEYS) for r in prof.get("rules", []))
+    s = prof.get("settings", {})
+    return (tuple(rules), s.get("baseline"), s.get("baseline_soc_reserve"))
+
+
+def _profile_matching(profiles: dict, current: dict):
+    sig = _profile_sig(current)
+    return next((k for k, v in profiles.items() if _profile_sig(v) == sig), None)
+
+
+def _profile_summary(name: str, prof: dict) -> dict:
+    s = prof.get("settings", {})
+    return {"name": name, "saved": prof.get("saved"), "rules": len(prof.get("rules", [])),
+            "baseline": s.get("baseline"), "baseline_soc_reserve": s.get("baseline_soc_reserve"),
+            "rule_list": prof.get("rules", [])}
+
+
+def _profiles_state() -> dict:
+    d = _profiles_load()
+    profs = d["profiles"]
+    try:
+        undo = json.loads(_PROFILE_UNDO_PATH.read_text(encoding="utf-8"))
+        undo = {"saved": undo.get("saved"), "to": undo.get("to")}
+    except (OSError, ValueError):
+        undo = None
+    return {"profiles": [_profile_summary(k, v) for k, v in profs.items()],
+            "current": _profile_matching(profs, _profile_current()),
+            "last_applied": d.get("last_applied") if d.get("last_applied") in profs else None,
+            "undo": undo}
+
+
+def _profile_save_current(name, overwrite: bool = False) -> str:
+    name = _profile_clean_name(name)
+    with _profile_lock:
+        d = _profiles_load()
+        key = _profile_find(d["profiles"], name)
+        if key and not overwrite:
+            raise _ProfileError(f"There is already a profile called '{key}'")
+        if not key and len(d["profiles"]) >= _PROFILE_MAX:
+            raise _ProfileError(f"There can be at most {_PROFILE_MAX} profiles")
+        if key:
+            del d["profiles"][key]
+        d["profiles"][name] = dict(_profile_current(), saved=time.time())
+        d["last_applied"] = name
+        _profiles_save(d)
+    _log_event("info", f"Schedule profile '{name}' saved from the current schedule")
+    return name
+
+
+def _profile_write_schedule(rules: list, settings: dict) -> None:
+    """Replace every rule and the baseline settings in one go."""
+    with _db() as conn:                      # one transaction: never half a schedule
+        conn.execute("DELETE FROM schedules")
+        for r in rules:
+            _mcp_insert(conn, r)
+        conn.commit()
+    _sched_set_config({k: settings[k] for k in ("baseline", "baseline_soc_reserve")
+                       if k in settings})
+
+
+def _profile_apply(name) -> str:
+    with _profile_lock:
+        d = _profiles_load()
+        key = _profile_find(d["profiles"], _profile_clean_name(name))
+        if not key:
+            raise _ProfileError(f"There is no profile called '{name}'")
+        prof = d["profiles"][key]
+        before = _profile_current()
+        undo = dict(before, saved=time.time(), to=key,
+                    was=_profile_matching(d["profiles"], before))
+        _PROFILE_UNDO_PATH.write_text(json.dumps(undo), encoding="utf-8")
+        _profile_write_schedule(prof.get("rules", []), prof.get("settings", {}))
+        d["last_applied"] = key
+        _profiles_save(d)
+    n = len(prof.get("rules", []))
+    _log_event("info", f"Schedule switched to profile '{key}' ({n} rule{'s' if n != 1 else ''})")
+    return key
+
+
+def _profile_undo() -> str:
+    with _profile_lock:
+        try:
+            snap = json.loads(_PROFILE_UNDO_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise _ProfileError("There is no profile switch to undo")
+        _profile_write_schedule(snap.get("rules", []), snap.get("settings", {}))
+        d = _profiles_load()
+        d["last_applied"] = snap.get("was")
+        _profiles_save(d)
+        _PROFILE_UNDO_PATH.unlink(missing_ok=True)
+    back = f"profile '{snap['was']}'" if snap.get("was") else "the previous schedule"
+    _log_event("info", f"Undid the switch to profile '{snap.get('to')}', back to {back}")
+    return back
+
+
+def _profile_delete(name) -> str:
+    with _profile_lock:
+        d = _profiles_load()
+        key = _profile_find(d["profiles"], _profile_clean_name(name))
+        if not key:
+            raise _ProfileError(f"There is no profile called '{name}'")
+        del d["profiles"][key]
+        if d.get("last_applied") == key:
+            d["last_applied"] = None
+        _profiles_save(d)
+    _log_event("info", f"Schedule profile '{key}' deleted")
+    return key
+
+
+def _profile_route(fn):
+    if not _action_authorised():
+        return jsonify({"ok": False, "error": "Unauthorised"}), 401
+    try:
+        msg = fn(request.get_json(silent=True) or {})
+    except _ProfileError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify(dict(_profiles_state(), ok=True, message=msg))
+
+
+@app.route("/api/schedules/profiles", methods=["GET"])
+def get_schedule_profiles():
+    if not _action_authorised():
+        return jsonify({"ok": False, "error": "Unauthorised"}), 401
+    return jsonify(dict(_profiles_state(), ok=True))
+
+
+@app.route("/api/schedules/profiles", methods=["POST"])
+def save_schedule_profile():
+    return _profile_route(lambda b: _profile_save_current(b.get("name"), bool(b.get("overwrite"))))
+
+
+@app.route("/api/schedules/profiles/apply", methods=["POST"])
+def apply_schedule_profile():
+    return _profile_route(lambda b: _profile_apply(b.get("name")))
+
+
+@app.route("/api/schedules/profiles/undo", methods=["POST"])
+def undo_schedule_profile():
+    return _profile_route(lambda b: _profile_undo())
+
+
+@app.route("/api/schedules/profiles/delete", methods=["POST"])
+def delete_schedule_profile():
+    return _profile_route(lambda b: _profile_delete(b.get("name")))
+
+
 @app.route("/api/schedules/config", methods=["POST"])
 def save_schedule_config():
     """Set the master on/off switch, baseline mode, and baseline SOC reserve."""
