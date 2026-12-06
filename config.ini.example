@@ -175,6 +175,38 @@ serial     =
 skill_id      =
 allow_control = no
 
+[axle]
+; Axle Energy grid events (Self-Dispatch mode). Axle pays for each kWh you
+; export during its events; the scheduler does the exporting, so it must be on.
+; Easiest to set up in Settings > Integrations > Axle Energy.
+;
+; token: from your Axle account, Account > Settings > Home Assistant. Keep it
+;        private - it is only ever stored here.
+; min_soc: how low an event starting in deep_floor_window may export (the
+;        overnight charge refills it soon after). Other events stop at the
+;        scheduler reserve.
+; max_soc: the highest the battery is topped up to before an event.
+; no_charge_window: never top up from the grid in this window (your peak).
+enabled           = no
+token             =
+min_soc           = 20
+max_soc           = 100
+deep_floor_window = 19:00-02:00
+no_charge_window  = 16:00-19:00
+
+[mcp]
+; AI assistants (Claude, ChatGPT, LM Studio, Cursor and others) through MCP,
+; at http://<dashboard>/mcp. Set up in Settings > Integrations > AI assistants:
+; "Make access token" there fills in token_hash (only a hash of the token is
+; stored, never the token itself).
+;
+; allow_control: also let the AI program the schedule, start or cancel a quick
+;        charge or export, and hold the battery. Every change is written to the
+;        event log, and there are at most 10 an hour. Off = read-only.
+enabled       = no
+token_hash    =
+allow_control = no
+
 [logging]
 ; Log level: warning (default) | info | debug
 ; Debug captures detailed inverter communication -- use only for fault diagnosis.
