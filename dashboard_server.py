@@ -10520,7 +10520,11 @@ def _mcp_rule(rule_id) -> dict:
 
 def _mcp_rule_text(r: dict) -> str:
     s = f"rule {r['id']} ({r['action']} {r['start']}-{r['end']}"
-    return s + (f" to {r['target_soc']}%)" if r["target_soc"] is not None else ")")
+    if r["target_soc"] is not None:
+        s += f" to {r['target_soc']}%"
+    if r["action"] in ("charge", "export") and r.get("power_pct") is not None:
+        s += f" at {r['power_pct'] * 2}% power"          # stored 0-50 = 0-100%
+    return s + ")"
 
 
 def _mcp_set_rule_enabled(args: dict) -> dict:
@@ -10656,7 +10660,10 @@ def _mcp_clean_rule(spec: dict) -> dict:
         raise _McpToolError("power_pct must be a whole number, 1-100")
     if not 1 <= pct <= 100:
         raise _McpToolError("power_pct must be between 1 and 100")
-    data["power_pct"] = max(1, round(pct / 2))          # stored 0-50 = 0-100%
+    # Stored 0-50 = 0-100%, so power moves in 2% steps. An odd figure rounds DOWN
+    # (75 -> 74%): never more power than was asked for. The reply's rule text
+    # gives the figure actually set.
+    data["power_pct"] = max(1, pct // 2)
     try:
         clean = _validate_rule(data)
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -10828,7 +10835,8 @@ _RULE_PROPS = {
     "days": {"type": "array", "items": {"type": "string", "enum": list(_MCP_DAYS)},
              "description": "default every day"},
     "target_soc": {"type": "integer", "description": "battery % (charge and export rules)"},
-    "power_pct": {"type": "integer", "description": "1-100% of the inverter's maximum, default 100"},
+    "power_pct": {"type": "integer", "description": "1-100% of the inverter's maximum, default 100. "
+                  "Set in 2% steps: an odd number rounds down (75 becomes 74)"},
     "predictive": {"type": "boolean",
                    "description": "charge rules only: set the target from the solar forecast"},
     "enabled": {"type": "boolean", "description": "default true"},

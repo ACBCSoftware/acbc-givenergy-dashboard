@@ -633,6 +633,21 @@ def test_update_and_delete_rule(ctl):
     assert len(rules()) == 1
 
 
+def test_power_rounds_down_and_shows_in_text(ctl):
+    c, _ = ctl
+    rid = add_rule("export", "16:00", "19:00", 40)
+    err, d = call(c, "update_rule", {"rule_id": rid, "power_pct": 75})
+    assert not err and rules()[0][5] == 37                      # 74%, never more than asked
+    assert d["message"].endswith("rule %d (export 16:00-19:00 to 40%% at 100%% power) "
+                                 "changed to rule %d (export 16:00-19:00 to 40%% at 74%% power)"
+                                 % (rid, rid))
+    err, d = call(c, "update_rule", {"rule_id": rid, "power_pct": 1})
+    assert not err and rules()[0][5] == 1                       # floor of 1 = 2%
+    hold = add_rule("hold", "05:00", "16:00", None)
+    err, d = call(c, "set_rule_enabled", {"rule_id": hold, "enabled": False})
+    assert "rule %d (hold 05:00-16:00) switched off" % hold in d["message"]
+
+
 def test_create_rule_limit(ctl):
     c, _ = ctl
     for h in range(ds._MCP_MAX_RULES):
