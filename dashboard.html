@@ -1577,7 +1577,7 @@ body.tiled #hist-series-row{flex-basis:100%}
       </div>
       <div class="sett-section">
         <div class="sett-heading">Backup &amp; Restore</div>
-        <div class="sett-hint">Daily backups are saved to the <strong>backups</strong> folder and pruned after the chosen number of days. Download a copy to move to another machine.</div>
+        <div class="sett-hint">Daily backups are saved to the <strong>backups</strong> folder, or to the backup folder you choose, and pruned after the chosen number of days. Download a copy to move to another machine.</div>
         <div class="sett-row">
           <label>Auto daily backup</label>
           <select id="s-bkenabled" style="background:rgba(0,0,0,0.35);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:.82rem;padding:8px 10px;width:58%">
@@ -1586,6 +1586,8 @@ body.tiled #hist-series-row{flex-basis:100%}
           </select>
         </div>
         <div class="sett-row"><label>Keep backups (days)</label><input id="s-bkkeep" type="number" min="1" max="60"></div>
+        <div class="sett-row"><label>Backup folder</label><input id="s-bkpath" type="text" maxlength="255" autocomplete="off" spellcheck="false"></div>
+        <div class="sett-hint">Leave blank to keep backups beside the database. To protect them if the SD card fails, give the full path of a folder on a USB drive or a mounted network share, for example <strong>/mnt/nas/givenergy</strong>. The folder must already exist: if the drive isn't mounted, that day's backup is skipped and shown here, so it never ends up on the SD card by mistake. In Docker, use the folder's path inside the container. Existing backups stay where they are.</div>
         <div class="sett-row"><label>Last backup</label><span class="sett-value" id="s-bklast" style="font-size:.8rem;color:var(--muted)">—</span></div>
         <div class="sett-row">
           <label>Download scope</label>
@@ -4544,7 +4546,10 @@ async function loadSettings() {
     $('s-checkupdates').value  = s.check_for_updates ? 'yes' : 'no';
     $('s-require-auth').value   = (s.require_auth === false) ? 'no' : 'yes';
     $('s-bkkeep').value        = s.backup_keep_days  || 7;
-    $('s-bklast').textContent = s.last_backup || '—';
+    $('s-bkpath').value = s.backup_path || '';
+    $('s-bkpath').placeholder = s.backup_path_default || 'backups folder';
+    $('s-bklast').textContent = s.backup_error ? 'Failed: ' + s.backup_error : (s.last_backup || '—');
+    $('s-bklast').style.color = s.backup_error ? '#f87171' : 'var(--muted)';
     $('s-bkscope').value = 'both'; _onBkScopeChange();
     $('s-bkmsg').textContent = '';
     $('s-wxpostcode').value = s.weather_postcode    || '';
@@ -4886,6 +4891,7 @@ async function _doSaveSettings(msgEl) {
     check_for_updates:   $('s-checkupdates').value === 'yes',
     require_auth:        $('s-require-auth').value === 'yes',
     backup_keep_days:    parseInt($('s-bkkeep').value) || 7,
+    backup_path:         $('s-bkpath').value.trim(),
     weather_postcode:         $('s-wxpostcode').value.trim().toUpperCase(),
     weather_geohash:          $('s-wxhash').value.trim(),
     weather_api_key:          $('s-wxkey').value.trim(),

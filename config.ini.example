@@ -55,9 +55,13 @@ poll_interval_mins = 30
 
 [backup]
 ; Automatic daily database backup (gzipped, kept for keep_days then pruned).
-; Stored in the "backups" folder next to this file.
+; Stored in the "backups" folder next to this file, unless path is set.
 enabled   = yes
 keep_days = 7
+; Optional: an existing folder on another drive or a mounted network share,
+; e.g. /mnt/nas/givenergy. It is never created, so an unmounted share skips
+; the backup instead of filling the SD card. Blank = the backups folder.
+path      =
 
 [colours]
 ; Chart bar and line colours (hex, e.g. #f59e0b). Defaults shown.

@@ -172,6 +172,10 @@ FRAME_ANCESTORS_RAW = _cfg.get("server", "frame_ancestors", fallback="")
 
 BACKUP_ENABLED   = _cfg.getboolean("backup", "enabled",   fallback=True)
 BACKUP_KEEP_DAYS = _cfg.getint("backup",     "keep_days", fallback=7)
+# Where the daily backups go. Blank = the "backups" folder beside the database.
+# Point it at a mounted network share or USB disk so the backups don't wear the
+# same SD card as the database, and survive it if it fails.
+BACKUP_PATH      = _cfg.get("backup", "path", fallback="").strip()
 
 CHECK_UPDATES = _cfg.getboolean("server", "check_for_updates", fallback=True)
 
@@ -1087,27 +1091,89 @@ PENDING_IMPORT        = Path(str(DB_PATH) + ".pending")       # history.db.pendi
 PENDING_CONFIG_IMPORT = Path(str(_CONFIG_PATH) + ".pending")  # config.ini.pending
 
 # ── Backup / restore ─────────────────────────────────────────────────────────
-def _make_backup_gz(dest: Path):
-    """Write a consistent, gzipped copy of the live database to `dest`.
-    Uses SQLite's online backup API so it's safe while the DB is being written."""
-    BACKUPS_DIR.mkdir(exist_ok=True)
-    tmp = dest.with_suffix(".tmpdb")
+_BACKUP_PATH_MAX = 255
+_backup_last_error = None      # why the last daily backup failed, shown in Settings
+_backup_failed_day = None      # don't retry a failed daily backup on every reading
+
+
+def _backup_dir() -> Path:
+    """The folder daily backups go to: the configured one, else the local default."""
+    return Path(BACKUP_PATH) if BACKUP_PATH else BACKUPS_DIR
+
+
+def _backup_path_problem(path: str) -> "str | None":
+    """Why `path` can't take backups, or None if it can. The local default is
+    created when needed. A custom folder never is: if a network share isn't
+    mounted, creating its folder would quietly put the backups on the SD card."""
+    if not path:
+        return None
+    d = Path(path)
+    if not d.is_absolute():
+        return "Give the full path of the backup folder, starting with /"
+    if not d.is_dir():
+        return f"The backup folder {path} doesn't exist (is the drive or share mounted?)"
+    if not os.access(d, os.W_OK | os.X_OK):
+        return f"The dashboard can't write to the backup folder {path}"
+    return None
+
+
+def _stream_db_gz(out: Path) -> bool:
+    """Gzip the live database page by page straight into `out`, with no full-size
+    copy written first. The single SELECT reads one consistent snapshot, while
+    writers carry on. False if this SQLite lacks the sqlite_dbpage table."""
     src = sqlite3.connect(DB_PATH)
     try:
-        bk = sqlite3.connect(str(tmp))
-        src.backup(bk)
-        bk.close()
+        try:
+            cur = src.execute("SELECT data FROM sqlite_dbpage ORDER BY pgno")
+        except sqlite3.OperationalError:
+            return False
+        with gzip.open(out, "wb", compresslevel=6) as g:
+            for (page,) in cur:
+                g.write(page)
+        return True
     finally:
         src.close()
-    with open(tmp, "rb") as f, gzip.open(dest, "wb") as g:
-        shutil.copyfileobj(f, g)
-    tmp.unlink(missing_ok=True)
+
+
+def _copy_db_gz(out: Path) -> None:
+    """Fallback: SQLite's online backup API to a temporary copy beside `out`, then
+    gzip it. The copy goes in the backup folder, so a backup to another drive
+    still writes nothing extra to the database's own disk."""
+    tmp = out.with_name(out.name + ".tmpdb")
+    try:
+        src = sqlite3.connect(DB_PATH)
+        try:
+            bk = sqlite3.connect(str(tmp))
+            src.backup(bk)
+            bk.close()
+        finally:
+            src.close()
+        with open(tmp, "rb") as f, gzip.open(out, "wb") as g:
+            shutil.copyfileobj(f, g)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _make_backup_gz(dest: Path):
+    """Write a consistent, gzipped copy of the live database to `dest`. Safe while
+    the database is being written. A half-written file never takes the real name,
+    so a backup cut short by a power cut or a full disk can't pass as a good one."""
+    dest = Path(dest)
+    dest.parent.mkdir(exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    try:
+        if not _stream_db_gz(part):
+            _copy_db_gz(part)
+        os.replace(part, dest)
+    finally:
+        part.unlink(missing_ok=True)
 
 def _prune_backups(days: int):
-    if not BACKUPS_DIR.exists():
+    bdir = _backup_dir()
+    if not bdir.exists():
         return
     cutoff = time.time() - days * 86400
-    for p in BACKUPS_DIR.glob("history-*.db.gz"):
+    for p in bdir.glob("history-*.db.gz"):
         try:
             if p.stat().st_mtime < cutoff:
                 p.unlink()
@@ -1117,23 +1183,35 @@ def _prune_backups(days: int):
 def _maybe_backup():
     """Create one auto-backup per calendar day (on the first reading after
     midnight), then prune old ones. Cheap no-op once today's exists."""
+    global _backup_last_error, _backup_failed_day
     if not BACKUP_ENABLED:
         return
-    dest = BACKUPS_DIR / f"history-{datetime.now().strftime('%Y%m%d')}.db.gz"
-    if dest.exists():
+    today = datetime.now().strftime('%Y%m%d')
+    dest = _backup_dir() / f"history-{today}.db.gz"
+    if dest.exists() or _backup_failed_day == today:
         return
     try:
+        problem = _backup_path_problem(BACKUP_PATH)
+        if problem:
+            raise OSError(problem)
         _make_backup_gz(dest)
         _prune_backups(BACKUP_KEEP_DAYS)
-        log.info("Daily backup written: %s", dest.name)
+        _backup_last_error = None
+        log.info("Daily backup written: %s", dest)
     except Exception as exc:
+        _backup_failed_day, _backup_last_error = today, str(exc)
         log.error("Backup failed: %s", exc)
+        _log_event("info", f"Daily backup failed: {exc}")
 
 def _last_backup_info():
     """Return (filename, iso-date) of the most recent auto-backup, or (None,None)."""
-    if not BACKUPS_DIR.exists():
+    bdir = _backup_dir()
+    try:
+        if not bdir.is_dir():
+            return None, None
+        files = sorted(bdir.glob("history-*.db.gz"))
+    except OSError:                          # a share that has gone away
         return None, None
-    files = sorted(BACKUPS_DIR.glob("history-*.db.gz"))
     if not files:
         return None, None
     latest = files[-1]
@@ -6251,6 +6329,9 @@ def get_settings():
         "weather_poll_mins":   WEATHER_POLL_MINS,
         "backup_enabled":      BACKUP_ENABLED,
         "backup_keep_days":    BACKUP_KEEP_DAYS,
+        "backup_path":         BACKUP_PATH,
+        "backup_path_default": str(BACKUPS_DIR),
+        "backup_error":        _backup_last_error,
         "last_backup":         _last_backup_info()[1] or "none yet",
         "check_for_updates":        CHECK_UPDATES,
         "require_auth":             REQUIRE_AUTH,
@@ -6317,7 +6398,8 @@ def save_settings():
     global DATA_RETENTION_DAYS, MET_API_KEY, MET_GEOHASH, WEATHER_POSTCODE, _last_weather_ts
     global ADMIN_HASH, WEATHER_POLL_MINS
     global POWER_UNITS, MAX_CHARGE_W, MAX_DISCHARGE_W
-    global BACKUP_ENABLED, BACKUP_KEEP_DAYS, CHECK_UPDATES, CHART_COLORS
+    global BACKUP_ENABLED, BACKUP_KEEP_DAYS, BACKUP_PATH, CHECK_UPDATES, CHART_COLORS
+    global _backup_failed_day, _backup_last_error
     global QUICK_ACTIONS_ENABLED, QUICK_CHARGE_POWER_PCT, QUICK_DISCHARGE_POWER_PCT, QUICK_CHARGE_TARGET_SOC
     global SF_LAT, SF_LON, SF_TILT, SF_AZ, SF_KWP, SF_API_KEY, SF_POSTCODE, _last_sf_ts
     global REQUIRE_AUTH
@@ -6347,6 +6429,13 @@ def save_settings():
         return jsonify({"ok": False, "error": "Postcode too long"}), 400
     if "sf_api_key" in data and len(str(data["sf_api_key"])) > 256:
         return jsonify({"ok": False, "error": "API key too long"}), 400
+    if "backup_path" in data:
+        bpath = str(data["backup_path"] or "").strip()
+        if len(bpath) > _BACKUP_PATH_MAX or any(c in bpath for c in "\r\n\0"):
+            return jsonify({"ok": False, "error": "Backup folder path too long or invalid"}), 400
+        problem = _backup_path_problem(bpath)
+        if problem:
+            return jsonify({"ok": False, "error": problem}), 400
 
     cfg  = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
     cfg.read(_CONFIG_PATH)
@@ -6376,6 +6465,12 @@ def save_settings():
         BACKUP_ENABLED = bool(data["backup_enabled"]); _set("backup", "enabled", "yes" if BACKUP_ENABLED else "no")
     if "backup_keep_days" in data:
         BACKUP_KEEP_DAYS = max(1, min(60, int(data["backup_keep_days"]))); _set("backup", "keep_days", BACKUP_KEEP_DAYS)
+    if "backup_path" in data:
+        new_path = str(data["backup_path"] or "").strip()
+        if new_path != BACKUP_PATH:
+            BACKUP_PATH = new_path
+            _backup_failed_day = _backup_last_error = None   # try again with the new folder
+        _set("backup", "path", BACKUP_PATH)
     if "check_for_updates" in data:
         CHECK_UPDATES = bool(data["check_for_updates"]); _set("server", "check_for_updates", "yes" if CHECK_UPDATES else "no")
     if "require_auth" in data:
