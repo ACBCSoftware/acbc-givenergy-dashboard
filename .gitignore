@@ -15,7 +15,9 @@ __pycache__/
 *.pyo
 *.egg-info/
 .pytest_cache/
-*.spec          # PyInstaller spec files (e.g. gen3-capture.spec)
+# PyInstaller spec files (e.g. gen3-capture.spec). A comment after a pattern
+# is part of the pattern in .gitignore, so it stays on its own line.
+*.spec
 
 # ─── Installer / packaging output ─────────────────────────────────────
 Output/
@@ -66,3 +68,12 @@ reference/
 .idea/
 .DS_Store
 Thumbs.db
+
+# ─── Local logs, captures and scratch scripts ───
+dashboard.log
+dashboard.log.*
+/gen2-capture-*.log
+/test_*.py
+
+# Design mockups: local only, never committed
+mockups/
