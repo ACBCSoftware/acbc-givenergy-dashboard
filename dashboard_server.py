@@ -377,6 +377,12 @@ for _i in range(1, _MAX_TOU_WINDOWS + 1):
     if _tn and _ts and _te:
         TARIFF_TOU.append({"name": _tn, "start": _ts, "end": _te,
                            "rate_p": _tr, "export_rate_p": _ter})
+# EV off-peak pricing (#62): on tariffs like Intelligent Octopus Go, power drawn
+# while the car charges is billed at the off-peak rate even outside the normal
+# window. Rate 0 means "use the cheapest time-of-use rate".
+TARIFF_EV_OFFPEAK   = _cfg.getboolean("tariff", "ev_offpeak",        fallback=False)
+TARIFF_EV_OFFPEAK_P = _cfg.getfloat("tariff",   "ev_offpeak_rate_p", fallback=0.0)
+_EV_CHARGING_W      = 500   # below this the charger is idle or topping off
 
 # ── Auto-tariff source ────────────────────────────────────────────────────────
 TARIFF_SOURCE     = _cfg.get("tariff", "tariff_source",      fallback="manual")
@@ -496,6 +502,29 @@ def _in_tou_window(ts: float) -> bool:
         if active:
             return True
     return False
+
+
+def _ev_offpeak_rate():
+    """The rate for import while the EV charges, or None when not in use: off,
+    or no rate given and no time-of-use rate to take the cheapest from."""
+    if not TARIFF_EV_OFFPEAK:
+        return None
+    if TARIFF_EV_OFFPEAK_P > 0:
+        return TARIFF_EV_OFFPEAK_P
+    rates = [w["rate_p"] for w in TARIFF_TOU if (w.get("rate_p") or 0) > 0]
+    return min(rates) if rates else None
+
+
+def _ev_import_rate(ts: float, ev_w):
+    """Import rate at ts if the EV was charging (ev_w at or above the charging
+    threshold) and EV off-peak pricing is on, else None. Never dearer than the
+    normal rate at that time."""
+    if ev_w is None or ev_w < _EV_CHARGING_W:
+        return None
+    r = _ev_offpeak_rate()
+    if r is None:
+        return None
+    return min(r, _tariff_import_rate(ts))
 
 
 # ── Auto-tariff fetch infrastructure ─────────────────────────────────────────
@@ -1603,7 +1632,7 @@ def _recompute_today_cost(grid_in_today: float = 0.0, grid_out_today: float = 0.
         try:
             with _db() as conn:
                 snap_rows = list(conn.execute(
-                    "SELECT ts, grid_w, grid_importing, grid_exporting "
+                    "SELECT ts, grid_w, grid_importing, grid_exporting, ev_w "
                     "FROM snapshots "
                     "WHERE date(ts,'unixepoch','localtime')=date('now','localtime') "
                     "ORDER BY ts"
@@ -1616,7 +1645,12 @@ def _recompute_today_cost(grid_in_today: float = 0.0, grid_out_today: float = 0.
                 delta = min(row["ts"] - prev_ts, 120.0)   # cap at 2 min (skip big service gaps)
                 prev_ts = row["ts"]
                 kwh = (row["grid_w"] or 0) / 1000.0 * delta / 3600.0
-                if _in_tou_window(row["ts"]):
+                ev_r = (_ev_import_rate(row["ts"], row["ev_w"])
+                        if row["grid_importing"] else None)
+                if ev_r is not None:
+                    imp_tou     += kwh * ev_r
+                    tou_imp_kwh += kwh
+                elif _in_tou_window(row["ts"]):
                     if row["grid_importing"]:
                         imp_tou     += kwh * _tariff_import_rate(row["ts"])
                         tou_imp_kwh += kwh
@@ -1724,7 +1758,7 @@ def _batch_compute_and_store_costs(dates: list):
                 grid_out_by_day[row["day"]] = row["grid_out_today"] or 0.0
             # All snapshots ordered by day then ts (for actual-delta computation)
             snap_rows = [r for r in conn.execute(
-                "SELECT ts, grid_w, grid_importing, grid_exporting, "
+                "SELECT ts, grid_w, grid_importing, grid_exporting, ev_w, "
                 "date(ts,'unixepoch','localtime') AS day "
                 "FROM snapshots WHERE ts >= ? AND ts < ? "
                 "ORDER BY ts",
@@ -1742,7 +1776,11 @@ def _batch_compute_and_store_costs(dates: list):
         delta = min(row["ts"] - prev_by_day[day], 120.0)
         prev_by_day[day] = row["ts"]
         kwh = (row["grid_w"] or 0) / 1000.0 * delta / 3600.0
-        if _in_tou_window(row["ts"]):
+        ev_r = _ev_import_rate(row["ts"], row["ev_w"]) if row["grid_importing"] else None
+        if ev_r is not None:
+            imp_tou_by_day[day]     += kwh * ev_r
+            tou_imp_kwh_by_day[day] += kwh
+        elif _in_tou_window(row["ts"]):
             if row["grid_importing"]:
                 imp_tou_by_day[day]     += kwh * _tariff_import_rate(row["ts"])
                 tou_imp_kwh_by_day[day] += kwh
@@ -2489,7 +2527,8 @@ def _handle_reading(data: dict, st: dict):
     _today_date = datetime.now().strftime("%Y-%m-%d")
 
     # End-of-day capture: when the date rolls over, persist yesterday's final cost
-    _use_accumulator = bool(TARIFF_TOU) or TARIFF_SOURCE in _VARIABLE_RATE_SOURCES
+    _use_accumulator = (bool(TARIFF_TOU) or TARIFF_SOURCE in _VARIABLE_RATE_SOURCES
+                        or (EV_ENABLED and _ev_offpeak_rate() is not None))
     if _tariff_configured() and _today_register_date and _today_date != _today_register_date:
         if _use_accumulator:
             _save_day_end_cost(_today_register_date,
@@ -2526,7 +2565,9 @@ def _handle_reading(data: dict, st: dict):
                          if _last_cost_poll_ts > 0 else float(POLL_INTERVAL))
                 kwh   = data.get("grid_w", 0) / 1000.0 * delta / 3600.0
                 if data.get("grid_importing"):
-                    _today_import_cost_p   += kwh * _tariff_import_rate(now)
+                    ev_r = _ev_import_rate(now, _ev.power_w()) if EV_ENABLED else None
+                    _today_import_cost_p   += kwh * (ev_r if ev_r is not None
+                                                     else _tariff_import_rate(now))
                 elif data.get("grid_exporting"):
                     _today_export_income_p += kwh * _tariff_export_rate(now)
                 _last_cost_poll_ts = now
@@ -6958,6 +6999,10 @@ def get_tariff():
         "export_rate_p":     TARIFF_EXPORT_P,
         "import_rate_p":     TARIFF_IMPORT_P,
         "tou_windows":       TARIFF_TOU,
+        "ev_offpeak":        TARIFF_EV_OFFPEAK,
+        "ev_offpeak_rate_p": TARIFF_EV_OFFPEAK_P,
+        "ev_offpeak_effective_p": _ev_offpeak_rate(),
+        "ev_enabled":        EV_ENABLED,
         # Auto-tariff fields
         "tariff_source":     TARIFF_SOURCE,
         "octopus_region":    OCTOPUS_REGION,
@@ -6972,6 +7017,7 @@ def save_tariff():
     global TARIFF_CURRENCY, TARIFF_STANDING_P, TARIFF_EXPORT_P, TARIFF_IMPORT_P
     global TARIFF_TOU, _tariff_dirty
     global TARIFF_SOURCE, OCTOPUS_REGION, OCTOPUS_POSTCODE
+    global TARIFF_EV_OFFPEAK, TARIFF_EV_OFFPEAK_P
     if not _authorised():
         return jsonify({"ok": False, "error": "Unauthorised"}), 401
     data = (request.get_json(silent=True) or {})
@@ -6985,6 +7031,13 @@ def save_tariff():
             return jsonify({"ok": False, "error": "Region must be a single letter A-P"}), 400
     if "octopus_postcode" in data and len(str(data["octopus_postcode"])) > 8:
         return jsonify({"ok": False, "error": "Postcode too long"}), 400
+    if "ev_offpeak_rate_p" in data:
+        try:
+            _evp = float(data["ev_offpeak_rate_p"] or 0)
+        except (TypeError, ValueError):
+            _evp = -1
+        if not (0 <= _evp <= 200):
+            return jsonify({"ok": False, "error": "EV off-peak rate must be between 0 and 200 p/kWh"}), 400
     if isinstance(data.get("tou_windows"), list):
         for w in data["tou_windows"][:_MAX_TOU_WINDOWS]:
             if len(str(w.get("name", "")).strip()) > 40:
@@ -7021,6 +7074,12 @@ def save_tariff():
     if "import_rate_p" in data:
         TARIFF_IMPORT_P = max(0.0, float(data["import_rate_p"]))
         cfg.set("tariff", "import_rate_p", str(TARIFF_IMPORT_P))
+    if "ev_offpeak" in data:
+        TARIFF_EV_OFFPEAK = bool(data["ev_offpeak"])
+        cfg.set("tariff", "ev_offpeak", "yes" if TARIFF_EV_OFFPEAK else "no")
+    if "ev_offpeak_rate_p" in data:
+        TARIFF_EV_OFFPEAK_P = float(data["ev_offpeak_rate_p"] or 0)
+        cfg.set("tariff", "ev_offpeak_rate_p", str(TARIFF_EV_OFFPEAK_P))
 
     windows = data.get("tou_windows")
     if isinstance(windows, list):

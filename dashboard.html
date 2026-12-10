@@ -1799,6 +1799,17 @@ body.tiled #hist-series-row{flex-basis:100%}
         <div class="sett-row"><label>Standing charge (p/day)</label><input id="tr-standing" type="number" min="0" step="0.01" placeholder="e.g. 53.00"></div>
       </div>
 
+      <!-- EV off-peak pricing (#62) -->
+      <div class="sett-section" id="tr-ev-section">
+        <div class="sett-heading">EV charging</div>
+        <div class="sett-hint">On tariffs like Intelligent Octopus Go, everything you import while the car is charging is billed at the off-peak rate, even outside the usual window. Turn this on to cost it that way. It uses the EV charger reading, so set up the EV charger under Settings &rarr; Inverter first.</div>
+        <div class="sett-row"><label>Off-peak while the EV charges</label>
+          <label class="sw"><input id="tr-ev-offpeak" type="checkbox"><span class="track"></span></label>
+        </div>
+        <div class="sett-row"><label>EV off-peak rate (p/kWh)</label><input id="tr-ev-rate" type="number" min="0" max="200" step="0.01" placeholder="blank = cheapest rate"></div>
+        <div class="sett-hint" id="tr-ev-status"></div>
+      </div>
+
       <!-- TOU windows (hidden for Agile/Tracker/Flexible) -->
       <div class="sett-section" id="tr-tou-section">
         <div class="sett-heading">Time-of-use rates</div>
@@ -4345,6 +4356,23 @@ function touRemoveWindow(btn) {
   _markTariffDirty();
 }
 
+function _evOffpeakStatus(s) {
+  const el = $('tr-ev-status');
+  if (!s.ev_offpeak) { el.textContent = ''; return; }
+  el.style.color = '';
+  if (!s.ev_enabled) {
+    el.style.color = '#fbbf24';
+    el.textContent = 'The EV charger is not set up yet, so nothing is repriced.';
+  } else if (s.ev_offpeak_effective_p == null) {
+    el.style.color = '#fbbf24';
+    el.textContent = 'Enter the off-peak rate: there is no time-of-use rate to take it from.';
+  } else {
+    el.textContent = 'Import while the EV charges is costed at '
+      + (+s.ev_offpeak_effective_p).toFixed(2) + 'p/kWh'
+      + (s.ev_offpeak_rate_p > 0 ? '.' : ' (your cheapest rate).');
+  }
+}
+
 async function loadTariff() {
   try {
     const r = await fetch('/api/tariff', { cache:'no-store', headers:{'X-Admin-Password':_adminPw} });
@@ -4362,6 +4390,9 @@ async function loadTariff() {
     $('tr-import').value   = s.import_rate_p   != null ? s.import_rate_p   : '';
     $('tr-export').value   = s.export_rate_p   != null ? s.export_rate_p   : '';
     $('tr-standing').value = s.standing_charge_p != null ? s.standing_charge_p : '';
+    $('tr-ev-offpeak').checked = !!s.ev_offpeak;
+    $('tr-ev-rate').value = s.ev_offpeak_rate_p > 0 ? s.ev_offpeak_rate_p : '';
+    _evOffpeakStatus(s);
 
     // TOU windows
     $('tou-list').innerHTML = '';
@@ -4410,6 +4441,8 @@ function _buildTariffBody() {
     import_rate_p:     parseFloat($('tr-import').value)   || 0,
     export_rate_p:     parseFloat($('tr-export').value)   || 0,
     standing_charge_p: parseFloat($('tr-standing').value) || 0,
+    ev_offpeak:        $('tr-ev-offpeak').checked,
+    ev_offpeak_rate_p: parseFloat($('tr-ev-rate').value) || 0,
     tou_windows:       windows,
     tariff_source:     $('tr-source').value,
     octopus_region:    ($('tr-region').value   || '').toUpperCase().trim(),
@@ -4447,6 +4480,8 @@ async function saveTariff() {
         $('tariff-msg').style.color = '#4ade80';
         $('tariff-msg').textContent = '✓ Saved';
         _tariffDirty = false;
+        fetch('/api/tariff', { cache:'no-store', headers:_settHeaders() })
+          .then(r => r.json()).then(_evOffpeakStatus).catch(() => {});
       } else {
         $('tariff-msg').style.color = '#f87171';
         $('tariff-msg').textContent = '✗ ' + (res.error || 'Save failed');

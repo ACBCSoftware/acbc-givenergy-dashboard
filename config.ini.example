@@ -105,6 +105,11 @@ standing_charge_p = 0
 ; tou_1_end            = 07:00
 ; tou_1_rate_p         = 7.50    ; import rate during this window
 ; tou_1_export_rate_p  = 15.00   ; export rate during this window (0 = use flat export_rate_p)
+; EV off-peak pricing: import while the EV charges is costed at the off-peak
+; rate (as on Intelligent Octopus Go). Needs the [ev] charger set up.
+; ev_offpeak_rate_p = 0 uses the cheapest time-of-use rate.
+ev_offpeak        = no
+ev_offpeak_rate_p = 0
 
 [predictive_charge]
 ; Predictive overnight charge target. When a charge schedule has "predictive"
