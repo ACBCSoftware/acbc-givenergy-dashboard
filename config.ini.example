@@ -53,6 +53,21 @@ geohash            =
 ; How often to fetch a new observation from Met Office (minutes, minimum 5)
 poll_interval_mins = 30
 
+[ev]
+; EV charger (myenergi Zappi), shown as a split of Home - it is already counted in it.
+; Uses myenergi's cloud. hub_serial is on the hub; the API key is from the myenergi app.
+enabled    = no
+hub_serial =
+api_key    =
+
+[heat_pump]
+; Heat pump power from an emonPi / EmonCMS on the home network, shown as a split of Home.
+; input is node/name (e.g. heatpump/electric_Power) or the input's number.
+enabled     = no
+emoncms_url =
+api_key     =
+input       =
+
 [backup]
 ; Automatic daily database backup (gzipped, kept for keep_days then pruned).
 ; Stored in the "backups" folder next to this file, unless path is set.

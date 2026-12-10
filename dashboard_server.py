@@ -155,6 +155,19 @@ ECOFLOW_ACCESS_KEY = _cfg.get(       "ecoflow", "access_key", fallback="").strip
 ECOFLOW_SECRET_KEY = _cfg.get(       "ecoflow", "secret_key", fallback="").strip()
 ECOFLOW_SERIAL     = _cfg.get(       "ecoflow", "serial",     fallback="").strip()
 
+# EV charger and heat pump (#62). Both loads are already inside the inverter's
+# Home figure, so they are read separately and shown as a split of Home: never
+# added on top. EV: a myenergi Zappi, via myenergi's cloud (hub serial + API key).
+# Heat pump: an emonPi / EmonCMS input on the LAN (base URL + read API key +
+# the input, as "node/name" or its numeric id).
+EV_ENABLED       = _cfg.getboolean("ev", "enabled",    fallback=False)
+EV_HUB_SERIAL    = _cfg.get(       "ev", "hub_serial", fallback="").strip()
+EV_API_KEY       = _cfg.get(       "ev", "api_key",    fallback="").strip()
+HP_ENABLED       = _cfg.getboolean("heat_pump", "enabled",     fallback=False)
+HP_EMONCMS_URL   = _cfg.get(       "heat_pump", "emoncms_url", fallback="").strip()
+HP_API_KEY       = _cfg.get(       "heat_pump", "api_key",     fallback="").strip()
+HP_INPUT         = _cfg.get(       "heat_pump", "input",       fallback="").strip()
+
 # Alexa custom skill (Echo Show). Blank skill_id = /alexa is not served at all.
 ALEXA_SKILL_ID      = _cfg.get(       "alexa", "skill_id",      fallback="").strip()
 ALEXA_ALLOW_CONTROL = _cfg.getboolean("alexa", "allow_control", fallback=False)
@@ -1461,6 +1474,14 @@ def init_db():
         # real data) because IS NOT NULL cannot use the plain ts index.
         conn.execute("CREATE INDEX IF NOT EXISTS idx_plugin_ts "
                      "ON snapshots(ts) WHERE plugin_w IS NOT NULL")
+        # Migration (#62): EV charger and heat pump watts, each a part of home_w.
+        # NULL when unknown (integration off, source offline), never 0, for the
+        # same reason as plugin_w. Partial indexes for the same reason too.
+        for col in ("ev_w", "hp_w"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE snapshots ADD COLUMN {col} REAL")
+            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{col}_ts "
+                         f"ON snapshots(ts) WHERE {col} IS NOT NULL")
         sched_cols = [r[1] for r in conn.execute("PRAGMA table_info(schedules)")]
         if "power_pct" not in sched_cols:
             conn.execute("ALTER TABLE schedules ADD COLUMN power_pct INTEGER NOT NULL DEFAULT 50")
@@ -1490,6 +1511,10 @@ def init_db():
                 p          REAL NOT NULL DEFAULT 0    -- plug-in kWh
             )
         """)
+        dt_cols = [r[1] for r in conn.execute("PRAGMA table_info(daily_totals)")]
+        for col in ("ev", "hp"):                  # EV / heat pump kWh (#62)
+            if col not in dt_cols:
+                conn.execute(f"ALTER TABLE daily_totals ADD COLUMN {col} REAL NOT NULL DEFAULT 0")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS agile_rates (
                 slot_start TEXT PRIMARY KEY,   -- '2026-06-09T16:00:00Z' (UTC)
@@ -1512,8 +1537,8 @@ def _log_snapshot(data):
             (ts, solar_w, home_w, battery_w, battery_charging, battery_discharging,
              grid_w, grid_importing, grid_exporting, soc,
              solar_today, grid_in_today, grid_out_today, bat_chg_today, bat_dis_today,
-             t_battery, t_heatsink, plugin_w, grid_v, grid_hz)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             t_battery, t_heatsink, plugin_w, grid_v, grid_hz, ev_w, hp_w)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (
             int(data["ts"]),
             data["solar_w"],   data["home_w"],
@@ -1527,6 +1552,7 @@ def _log_snapshot(data):
             # without either needing to know the EcoFlow exists.
             _ef_power_w(),
             data.get("grid_v"), data.get("grid_hz"),
+            _ev.power_w(), _hp.power_w(),
         ))
         conn.commit()
 
@@ -5402,6 +5428,14 @@ def api_data():
         data["plugin_w"]       = data["ecoflow"]["power_w"]
         data["plugin_today"]   = round(_plugin_kwh_today(), 2)
     data["ecoflow_enabled"] = ECOFLOW_ENABLED
+    # EV charger and heat pump (#62): parts of home_w, never added to it.
+    data["ev_enabled"], data["heat_pump_enabled"] = EV_ENABLED, HP_ENABLED
+    if EV_ENABLED:
+        data["ev"] = _ev.snapshot(True, _load_kwh_for_day("ev_w", _today_str()))
+        data["ev_w"] = data["ev"]["power_w"]
+    if HP_ENABLED:
+        data["heat_pump"] = _hp.snapshot(True, _load_kwh_for_day("hp_w", _today_str()))
+        data["hp_w"] = data["heat_pump"]["power_w"]
     # Battery bank capacity for the home-screen battery line. Cached, so this
     # costs nothing per request.
     data["battery_capacity_kwh"] = _battery_capacity_kwh()
@@ -6376,6 +6410,15 @@ def get_settings():
         "ecoflow_serial":     ECOFLOW_SERIAL,
         "ecoflow_configured": bool(ECOFLOW_ACCESS_KEY and ECOFLOW_SECRET_KEY),
         "ecoflow_status":     _ef_status,
+        "ev_enabled":         EV_ENABLED,
+        "ev_hub_serial":      EV_HUB_SERIAL,
+        "ev_configured":      bool(EV_API_KEY),
+        "ev_status":          _ev.status,
+        "hp_enabled":         HP_ENABLED,
+        "hp_emoncms_url":     HP_EMONCMS_URL,
+        "hp_input":           HP_INPUT,
+        "hp_configured":      bool(HP_API_KEY),
+        "hp_status":          _hp.status,
         "axle_enabled":       AXLE_ENABLED,
         "axle_configured":    bool(AXLE_TOKEN),
         "axle_min_soc":       AXLE_MIN_SOC,
@@ -6436,6 +6479,9 @@ def save_settings():
         problem = _backup_path_problem(bpath)
         if problem:
             return jsonify({"ok": False, "error": problem}), 400
+    _load_err = _load_settings_problem(data)
+    if _load_err:
+        return jsonify({"ok": False, "error": _load_err}), 400
 
     cfg  = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
     cfg.read(_CONFIG_PATH)
@@ -6661,6 +6707,44 @@ def save_settings():
         ECOFLOW_ENABLED = want
         _set("ecoflow", "enabled", "yes" if want else "no")
 
+    # ── EV charger and heat pump (#62) ───────────────────────────────────────
+    # Keys are write-only, as for EcoFlow: blank means keep the saved one.
+    global EV_ENABLED, EV_HUB_SERIAL, EV_API_KEY
+    global HP_ENABLED, HP_EMONCMS_URL, HP_API_KEY, HP_INPUT
+    if "ev_hub_serial" in data:
+        EV_HUB_SERIAL = str(data["ev_hub_serial"]).strip()
+        _set("ev", "hub_serial", EV_HUB_SERIAL)
+    if str(data.get("ev_api_key") or "").strip():
+        EV_API_KEY = str(data["ev_api_key"]).strip()
+        _set("ev", "api_key", EV_API_KEY)
+    if "ev_enabled" in data:
+        want = bool(data["ev_enabled"])
+        if want and not (EV_HUB_SERIAL and EV_API_KEY):
+            return jsonify({"ok": False,
+                            "error": "Enter your myenergi hub serial and API key first"}), 400
+        if want != EV_ENABLED:
+            _log_event("info", f"EV charger integration {'enabled' if want else 'disabled'}")
+        EV_ENABLED = want
+        _set("ev", "enabled", "yes" if want else "no")
+    if "hp_emoncms_url" in data:
+        HP_EMONCMS_URL = str(data["hp_emoncms_url"]).strip().rstrip("/")
+        _set("heat_pump", "emoncms_url", HP_EMONCMS_URL)
+    if str(data.get("hp_api_key") or "").strip():
+        HP_API_KEY = str(data["hp_api_key"]).strip()
+        _set("heat_pump", "api_key", HP_API_KEY)
+    if "hp_input" in data:
+        HP_INPUT = str(data["hp_input"]).strip()
+        _set("heat_pump", "input", HP_INPUT)
+    if "hp_enabled" in data:
+        want = bool(data["hp_enabled"])
+        if want and not (HP_EMONCMS_URL and HP_INPUT):
+            return jsonify({"ok": False,
+                            "error": "Enter the EmonCMS address and choose the heat pump input first"}), 400
+        if want != HP_ENABLED:
+            _log_event("info", f"Heat pump integration {'enabled' if want else 'disabled'}")
+        HP_ENABLED = want
+        _set("heat_pump", "enabled", "yes" if want else "no")
+
     # ── Axle Energy ───────────────────────────────────────────────────────────
     global AXLE_ENABLED, AXLE_TOKEN, AXLE_MIN_SOC, AXLE_MAX_SOC
     global AXLE_DEEP_FLOOR_WINDOW, AXLE_NO_CHARGE_WINDOW, _axle_event, _axle_status
@@ -6755,6 +6839,64 @@ def api_syslog_test():
             if SYSLOG_PROTOCOL == "udp" else "")
     return jsonify({"ok": True,
                     "message": f"Sent on {' + '.join(sent)} via {proto}.{note}"})
+
+
+def _load_settings_problem(data: dict) -> "str | None":
+    """Validate the EV and heat pump settings before anything is written."""
+    for k in ("ev_hub_serial", "ev_api_key", "hp_api_key", "hp_input", "hp_emoncms_url"):
+        v = str(data.get(k) or "")
+        if len(v) > 256 or any(c in v for c in "\r\n\0"):
+            return "That setting is too long or has invalid characters"
+    serial = str(data.get("ev_hub_serial") or "").strip()
+    if serial and not serial.isdigit():
+        return "The myenergi hub serial is the number on the hub, digits only"
+    url = str(data.get("hp_emoncms_url") or "").strip()
+    if url and not re.match(r"^https?://[^\s/]+", url):
+        return "Give the EmonCMS address with http:// or https://, e.g. http://192.168.1.50"
+    want = str(data.get("hp_input") or "").strip()
+    if want and not (want.isdigit() or re.fullmatch(r"[^/\s]+/[^/]+", want)):
+        return "Give the input as node/name (e.g. heatpump/electric_Power) or its number"
+    return None
+
+
+@app.route("/api/ev/test", methods=["POST"])
+def api_ev_test():
+    """Read the Zappi once with the saved hub serial and key. Read-only."""
+    if not _authorised():
+        return jsonify({"ok": False, "error": "Unauthorised"}), 401
+    if not (EV_HUB_SERIAL and EV_API_KEY):
+        return jsonify({"ok": False, "error": "Enter your myenergi hub serial and API key first"}), 400
+    try:
+        watts, detail = _ev_read()
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+    return jsonify({"ok": True, "power_w": round(watts), **detail})
+
+
+@app.route("/api/heatpump/test", methods=["POST"])
+def api_heatpump_test():
+    """Read EmonCMS once. Lists the inputs that look like power, so the right one
+    can be picked, and reads the chosen input if there is one. Read-only."""
+    if not _authorised():
+        return jsonify({"ok": False, "error": "Unauthorised"}), 401
+    if not HP_EMONCMS_URL:
+        return jsonify({"ok": False, "error": "Enter the EmonCMS address first"}), 400
+    try:
+        inputs = _emoncms_inputs(HP_EMONCMS_URL, HP_API_KEY)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+    cands = [{"input": f"{i.get('nodeid')}/{i.get('name')}", "id": i.get("id"),
+              "value": i.get("value")}
+             for i in inputs if "power" in str(i.get("name", "")).lower()][:40]
+    out = {"ok": True, "candidates": cands, "power_w": None}
+    if HP_INPUT:
+        inp = _emoncms_pick(inputs, HP_INPUT)
+        if inp is None:
+            out["error"] = f"No input {HP_INPUT} - pick one of the inputs below"
+        else:
+            out["power_w"] = inp.get("value")
+            out["input"] = f"{inp.get('nodeid')}/{inp.get('name')}"
+    return jsonify(out)
 
 
 @app.route("/api/ecoflow/test", methods=["POST"])
@@ -7960,47 +8102,258 @@ def _ef_snapshot() -> dict:
 
 
 _EF_KWH_MAX_GAP = 120     # seconds; ignore longer gaps rather than inflating them
-_ef_kwh_cache: dict = {}  # day -> (kwh, fetched_at)
+_ef_kwh_cache: dict = {}  # (column, day) -> (kwh, fetched_at)
 _EF_KWH_TTL     = 60
 
 
-def _plugin_kwh_for_day(day: str) -> float:
-    """Integrate the recorded plugin_w column over one local calendar day.
+_KWH_COLUMNS = ("plugin_w", "ev_w", "hp_w")   # the only columns integrated to kWh
+
+
+def _integrate_kwh(conn, col: str, t0: int, t1: int) -> float:
+    """kWh from one watts column over [t0, t1): power x elapsed time, ignoring
+    gaps longer than the cap so a restart or an offline run cannot invent energy.
+    NULL rows (source offline) contribute nothing."""
+    assert col in _KWH_COLUMNS
+    prev_ts, total = None, 0.0
+    # ts range, not date(...,'localtime'): the latter cannot use the index and
+    # costs a full table scan. The partial index on the column keeps it cheap.
+    for ts, w in conn.execute(
+            f"SELECT ts, {col} FROM snapshots "
+            f"WHERE ts >= ? AND ts < ? AND {col} IS NOT NULL ORDER BY ts", (t0, t1)):
+        if prev_ts is not None:
+            gap = ts - prev_ts
+            if 0 < gap <= _EF_KWH_MAX_GAP:
+                total += (w or 0) * gap / 3600.0 / 1000.0
+        prev_ts = ts
+    return total
+
+
+def _load_kwh_for_day(col: str, day: str) -> float:
+    """Integrate a recorded watts column over one local calendar day.
 
     Derived from stored samples rather than a running accumulator so it is
-    self-healing: a restart, a backfill or a corrected row all just work.
-    NULL rows (device offline) contribute nothing, which is right -- overnight
-    the true output really is zero."""
-    cached = _ef_kwh_cache.get(day)
+    self-healing: a restart, a backfill or a corrected row all just work."""
+    cached = _ef_kwh_cache.get((col, day))
     if cached and (time.time() - cached[1]) < _EF_KWH_TTL:
         return cached[0]
-    total = 0.0
     try:
         with _db() as conn:
             t0, t1 = _local_day_bounds(day)
-            # ts range, not date(...,'localtime'): the latter cannot use the
-            # index and costs a full table scan. /api/data calls this on every
-            # poll, so it has to be cheap.
-            rows = conn.execute(
-                "SELECT ts, plugin_w FROM snapshots "
-                "WHERE ts >= ? AND ts < ? AND plugin_w IS NOT NULL "
-                "ORDER BY ts", (t0, t1)).fetchall()
-        prev_ts = None
-        for r in rows:
-            if prev_ts is not None:
-                gap = r["ts"] - prev_ts
-                if 0 < gap <= _EF_KWH_MAX_GAP:
-                    total += (r["plugin_w"] or 0) * gap / 3600.0 / 1000.0
-            prev_ts = r["ts"]
+            total = _integrate_kwh(conn, col, t0, t1)
     except Exception as exc:
-        log.debug("Plug-in kWh for %s failed: %s", day, exc)
+        log.debug("%s kWh for %s failed: %s", col, day, exc)
         return 0.0
-    _ef_kwh_cache[day] = (total, time.time())
+    _ef_kwh_cache[(col, day)] = (total, time.time())
     return total
+
+
+def _plugin_kwh_for_day(day: str) -> float:
+    return _load_kwh_for_day("plugin_w", day)
 
 
 def _plugin_kwh_today() -> float:
     return _plugin_kwh_for_day(datetime.now().strftime("%Y-%m-%d"))
+
+
+# ── EV charger and heat pump (#62) ────────────────────────────────────────────
+# Two simple pollers. Each keeps its last good reading; power_w() is None when
+# that reading is too old, so a source going offline shows as "unknown" (NULL
+# in the database), never as a believable 0 W.
+_EV_POLL_SECS = 30           # myenergi's cloud: don't hammer it
+_HP_POLL_SECS = 15           # EmonCMS on the LAN
+_LOAD_MAX_BACKOFF = 300
+
+
+class _LoadError(Exception):
+    pass
+
+
+class _LoadSource:
+    def __init__(self, label: str, max_age: int):
+        self.label, self.max_age = label, max_age
+        self.lock = threading.Lock()
+        self.watts = None
+        self.at = 0.0                 # when the last good reading arrived
+        self.status = "disabled"
+        self.detail: dict = {}
+
+    def ok(self, watts: float, detail: dict):
+        with self.lock:
+            self.watts, self.at, self.detail = max(0.0, float(watts)), time.time(), detail
+            self.status = "ok"
+
+    def fail(self, msg: str):
+        with self.lock:
+            self.status = f"error: {msg}"
+
+    def off(self):
+        with self.lock:
+            self.watts, self.at, self.detail, self.status = None, 0.0, {}, "disabled"
+
+    def power_w(self):
+        with self.lock:
+            if self.watts is None or time.time() - self.at > self.max_age:
+                return None
+            return self.watts
+
+    def snapshot(self, enabled: bool, today_kwh: float) -> dict:
+        w = self.power_w()
+        with self.lock:
+            age = int(time.time() - self.at) if self.at else None
+            return {"enabled": enabled, "online": w is not None, "status": self.status,
+                    "power_w": round(w) if w is not None else None,
+                    "age_secs": age, "today_kwh": round(today_kwh, 2), **self.detail}
+
+
+_ev = _LoadSource("EV charger", max_age=_EV_POLL_SECS * 4)
+_hp = _LoadSource("heat pump",  max_age=_HP_POLL_SECS * 6)
+
+_UA = {"User-Agent": "ACBC-GivEnergy-Dashboard"}
+
+# myenergi: the director tells each account which server holds it (the
+# X_MYENERGI-asn header). Only real myenergi servers are followed, so the hub
+# serial and key are never sent anywhere else.
+_MYENERGI_DIRECTOR = "https://director.myenergi.net"
+_MYENERGI_ASN_RE   = re.compile(r"^s\d{1,3}\.myenergi\.net$")
+_myenergi_host     = None
+_ZAPPI_PLUG = {"A": "not connected", "B1": "connected", "B2": "waiting for the car",
+               "C1": "ready to charge", "C2": "charging", "F": "fault"}
+_ZAPPI_MODE = {1: "Fast", 2: "Eco", 3: "Eco+", 4: "Stopped"}
+
+
+def _myenergi_get(path: str):
+    """GET a myenergi API path with digest auth, following the account's server."""
+    global _myenergi_host
+    host = _myenergi_host or _MYENERGI_DIRECTOR
+    for attempt in (1, 2):
+        mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        mgr.add_password(None, host, EV_HUB_SERIAL, EV_API_KEY)
+        opener = urllib.request.build_opener(urllib.request.HTTPDigestAuthHandler(mgr))
+        try:
+            with opener.open(urllib.request.Request(host + path, headers=_UA), timeout=15) as r:
+                asn = (r.headers.get("X_MYENERGI-asn") or "").strip().lower()
+                body = json.loads(r.read().decode("utf-8", "replace") or "null")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise _LoadError("myenergi rejected the hub serial or API key")
+            if host != _MYENERGI_DIRECTOR and attempt == 1:
+                _myenergi_host, host = None, _MYENERGI_DIRECTOR    # account moved
+                continue
+            raise _LoadError(f"myenergi replied HTTP {exc.code}")
+        if _MYENERGI_ASN_RE.match(asn) and "https://" + asn != host:
+            _myenergi_host = "https://" + asn
+        return body
+    raise _LoadError("myenergi could not be reached")
+
+
+def _zappi_parse(body) -> "tuple[float, dict]":
+    """(watts into the car, detail) from a cgi-jstatus-Z reply. `div` is the
+    charge power; several Zappis on one hub are added together."""
+    zs = body.get("zappi") if isinstance(body, dict) else None
+    if not isinstance(zs, list) or not zs:
+        raise _LoadError("No Zappi found on this myenergi account")
+    watts = 0.0
+    for z in zs:
+        try:
+            watts += max(0.0, float(z.get("div") or 0))
+        except (TypeError, ValueError):
+            pass
+    z = zs[0]
+    detail = {"plug": _ZAPPI_PLUG.get(z.get("pst"), z.get("pst")),
+              "mode": _ZAPPI_MODE.get(z.get("zmo")),
+              "session_kwh": z.get("che"), "chargers": len(zs)}
+    return watts, detail
+
+
+def _ev_read() -> "tuple[float, dict]":
+    return _zappi_parse(_myenergi_get("/cgi-jstatus-Z"))
+
+
+def _emoncms_inputs(url: str, key: str) -> list:
+    base = url.rstrip("/")
+    q = "?" + urllib.parse.urlencode({"apikey": key}) if key else ""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(
+                f"{base}/input/list.json{q}", headers=_UA), timeout=10) as r:
+            body = json.loads(r.read().decode("utf-8", "replace") or "null")
+    except urllib.error.HTTPError as exc:
+        raise _LoadError(f"EmonCMS replied HTTP {exc.code}")
+    except (urllib.error.URLError, OSError) as exc:
+        raise _LoadError(f"Could not reach EmonCMS at {base}: {getattr(exc, 'reason', exc)}")
+    except ValueError:
+        raise _LoadError("EmonCMS sent something that isn't JSON - check the address")
+    if isinstance(body, dict):              # {"success": false, "message": ...}
+        raise _LoadError(f"EmonCMS: {body.get('message') or 'request refused - check the API key'}")
+    if not isinstance(body, list):
+        raise _LoadError("EmonCMS sent an unexpected reply")
+    return body
+
+
+def _emoncms_pick(inputs: list, want: str):
+    want = want.strip()
+    if want.isdigit():
+        return next((i for i in inputs if str(i.get("id")) == want), None)
+    node, _, name = want.partition("/")
+    return next((i for i in inputs if str(i.get("nodeid")) == node
+                 and str(i.get("name")) == name), None)
+
+
+def _hp_read() -> "tuple[float, dict]":
+    if not HP_INPUT:
+        raise _LoadError("Choose which EmonCMS input is the heat pump's power")
+    inp = _emoncms_pick(_emoncms_inputs(HP_EMONCMS_URL, HP_API_KEY), HP_INPUT)
+    if inp is None:
+        raise _LoadError(f"EmonCMS has no input {HP_INPUT}")
+    try:
+        watts = float(inp.get("value"))
+    except (TypeError, ValueError):
+        raise _LoadError(f"Input {HP_INPUT} has no value yet")
+    try:
+        age = time.time() - float(inp.get("time") or 0)
+    except (TypeError, ValueError):
+        age = 0
+    if age > _hp.max_age:
+        raise _LoadError(f"Input {HP_INPUT} hasn't updated for {int(age // 60)} min")
+    return watts, {"input": f"{inp.get('nodeid')}/{inp.get('name')}"}
+
+
+def _load_loop(src: _LoadSource, enabled, read, every: int):
+    backoff = every
+    while True:
+        if not enabled():
+            src.off()
+            time.sleep(10)
+            continue
+        try:
+            watts, detail = read()
+            src.ok(watts, detail)
+            backoff = every
+            time.sleep(every)
+        except Exception as exc:
+            src.fail(str(exc))
+            log.warning("%s: %s (retry in %ds)", src.label, exc, backoff)
+            time.sleep(backoff)
+            backoff = min(backoff * 2, _LOAD_MAX_BACKOFF)
+
+
+def _ev_ready() -> bool:
+    return EV_ENABLED and bool(EV_HUB_SERIAL and EV_API_KEY)
+
+
+def _hp_ready() -> bool:
+    return HP_ENABLED and bool(HP_EMONCMS_URL)
+
+
+def _ev_loop():
+    _load_loop(_ev, _ev_ready, _ev_read, _EV_POLL_SECS)
+
+
+def _hp_loop():
+    _load_loop(_hp, _hp_ready, _hp_read, _HP_POLL_SECS)
+
+
+def _today_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
 
 
 
@@ -8036,29 +8389,20 @@ def _rollup_day(conn, day: str) -> None:
         conn.execute("DELETE FROM daily_totals WHERE day = ?", (day,))
         return
 
-    # Plug-in energy: power x elapsed time, ignoring gaps longer than the cap so
-    # a restart or an overnight offline run cannot invent energy. The partial
-    # index on plugin_w keeps this to the handful of rows that have a value.
-    prev_ts, total = None, 0.0
-    for ts, w in conn.execute(
-            "SELECT ts, plugin_w FROM snapshots "
-            "WHERE ts >= ? AND ts < ? AND plugin_w IS NOT NULL ORDER BY ts",
-            (t0, t1)):
-        if prev_ts is not None:
-            gap = ts - prev_ts
-            if 0 < gap <= _EF_KWH_MAX_GAP:
-                total += (w or 0) * gap / 3600.0 / 1000.0
-        prev_ts = ts
+    # Plug-in, EV and heat pump energy: power x elapsed time (see _integrate_kwh).
+    total = _integrate_kwh(conn, "plugin_w", t0, t1)
+    ev_kwh = _integrate_kwh(conn, "ev_w", t0, t1)
+    hp_kwh = _integrate_kwh(conn, "hp_w", t0, t1)
 
     conn.execute(
-        "INSERT INTO daily_totals (day,last_ts,s,gi,go_,bc,bd,p) "
-        "VALUES (?,?,?,?,?,?,?,?) "
+        "INSERT INTO daily_totals (day,last_ts,s,gi,go_,bc,bd,p,ev,hp) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(day) DO UPDATE SET "
         "  last_ts=excluded.last_ts, s=excluded.s, gi=excluded.gi, go_=excluded.go_, "
-        "  bc=excluded.bc, bd=excluded.bd, p=excluded.p",
+        "  bc=excluded.bc, bd=excluded.bd, p=excluded.p, ev=excluded.ev, hp=excluded.hp",
         (day, row["ts"], row["solar_today"] or 0, row["grid_in_today"] or 0,
          row["grid_out_today"] or 0, row["bat_chg_today"] or 0,
-         row["bat_dis_today"] or 0, round(total, 3)))
+         row["bat_dis_today"] or 0, round(total, 3), round(ev_kwh, 3), round(hp_kwh, 3)))
 
 
 def _ensure_daily_totals() -> None:
@@ -8467,6 +8811,8 @@ def api_power():
                                ELSE  CAST(grid_w AS REAL) END))        AS grid_w,
                 ROUND(AVG(CASE WHEN soc BETWEEN 0 AND 100 THEN soc END)) AS soc,
                 ROUND(AVG(plugin_w))                                    AS plugin_w,
+                ROUND(AVG(ev_w))                                        AS ev_w,
+                ROUND(AVG(hp_w))                                        AS hp_w,
                 ROUND(AVG(grid_v),  1)                                  AS grid_v,
                 ROUND(AVG(grid_hz), 2)                                  AS grid_hz
             FROM snapshots
@@ -8476,7 +8822,9 @@ def api_power():
         """, (t0, t1)).fetchall()
 
     return jsonify({"ok": True, "day": day, "points": [dict(r) for r in rows],
-                    "plugin_kwh": round(_plugin_kwh_for_day(day), 2)})
+                    "plugin_kwh": round(_plugin_kwh_for_day(day), 2),
+                    "ev_kwh": round(_load_kwh_for_day("ev_w", day), 2),
+                    "hp_kwh": round(_load_kwh_for_day("hp_w", day), 2)})
 
 @app.route("/healthz")
 def healthz():
@@ -10249,6 +10597,13 @@ def _mcp_live_status(_args: dict) -> dict:
     if ECOFLOW_ENABLED:
         out["plugin_solar_w"] = d.get("plugin_w")
         out["today"]["plugin_solar_kwh"] = d.get("plugin_today")
+    # EV charger and heat pump: parts of home_w, not extra to it (#62)
+    if EV_ENABLED:
+        out["ev_charging_w"] = round(_ev.power_w()) if _ev.power_w() is not None else None
+        out["today"]["ev_charging_kwh"] = round(_load_kwh_for_day("ev_w", _today_str()), 2)
+    if HP_ENABLED:
+        out["heat_pump_w"] = round(_hp.power_w()) if _hp.power_w() is not None else None
+        out["today"]["heat_pump_kwh"] = round(_load_kwh_for_day("hp_w", _today_str()), 2)
     if _tariff_configured():
         out["today"].update({
             "currency_symbol": TARIFF_CURRENCY,
@@ -11203,6 +11558,10 @@ if __name__ == "__main__":
 
     # EcoFlow STREAM MQTT subscriber — inert until the integration is enabled.
     threading.Thread(target=_ef_loop, daemon=True).start()
+
+    # EV charger (myenergi) and heat pump (EmonCMS) readers (#62) - inert until enabled.
+    threading.Thread(target=_ev_loop, daemon=True).start()
+    threading.Thread(target=_hp_loop, daemon=True).start()
 
     # Cost back-fill worker — idle unless imported history needs costing.
     threading.Thread(target=_cost_backfill_loop, daemon=True).start()

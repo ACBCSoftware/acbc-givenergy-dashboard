@@ -1143,6 +1143,7 @@ body.tiled #hist-series-row{flex-basis:100%}
       </div>
       <div class="node-val" id="v-home">—</div>
       <div class="node-lbl">Home</div>
+      <div class="node-sub" id="v-home-split" style="display:none"></div>
     </div>
 
     <!-- 🔋 Battery — bottom left, text below ring -->
@@ -1698,6 +1699,36 @@ body.tiled #hist-series-row{flex-basis:100%}
         </div>
       </div>
 
+      <div class="sett-section">
+        <div class="sett-heading">EV Charger (myenergi Zappi)</div>
+        <div class="sett-hint">Shows how much of Home is the car charging. The charger is already counted in Home, so this splits it out rather than adding to it. It uses myenergi's cloud: the hub serial is on the hub, and the API key comes from the myenergi app or website (Advanced &rarr; API key).</div>
+        <div class="sett-row"><label>Enable</label>
+          <label class="sw"><input id="s-ev-enabled" type="checkbox"><span class="track"></span></label>
+        </div>
+        <div class="sett-row"><label>Hub serial</label><input id="s-ev-serial" type="text" inputmode="numeric" autocomplete="off" maxlength="20"></div>
+        <div class="sett-row"><label>API key</label><input id="s-ev-key" type="password" autocomplete="off" placeholder="Paste API key"></div>
+        <div class="tr-fetch-row">
+          <button class="ctrl-btn ctrl-btn-sm" id="s-ev-test" onclick="evTest()">Test connection</button>
+          <span id="s-ev-status" class="tr-fetch-status"></span>
+        </div>
+      </div>
+
+      <div class="sett-section">
+        <div class="sett-heading">Heat Pump (emonPi / EmonCMS)</div>
+        <div class="sett-hint">Shows how much of Home is the heat pump, read from your emonPi or EmonCMS on the home network. Use its address, a read API key (from My Account), and the input that measures the heat pump's electricity use. Test connection lists the power inputs to choose from.</div>
+        <div class="sett-row"><label>Enable</label>
+          <label class="sw"><input id="s-hp-enabled" type="checkbox"><span class="track"></span></label>
+        </div>
+        <div class="sett-row"><label>EmonCMS address</label><input id="s-hp-url" type="text" autocomplete="off" spellcheck="false" placeholder="http://192.168.1.50"></div>
+        <div class="sett-row"><label>Read API key</label><input id="s-hp-key" type="password" autocomplete="off" placeholder="Paste read API key"></div>
+        <div class="sett-row"><label>Power input</label><input id="s-hp-input" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. heatpump/electric_Power"></div>
+        <div class="tr-fetch-row">
+          <button class="ctrl-btn ctrl-btn-sm" id="s-hp-test" onclick="hpTest()">Test connection</button>
+          <span id="s-hp-status" class="tr-fetch-status"></span>
+        </div>
+        <div id="s-hp-cands" style="display:none;margin-top:6px;font-size:.78rem"></div>
+      </div>
+
       <button class="sett-save-btn" id="sett-save-inverter">Save Settings</button>
       <div id="sett-msg-inverter" class="sett-msg"></div>
     </div>
@@ -2136,6 +2167,8 @@ body.tiled #hist-series-row{flex-basis:100%}
         <button class="sbtn active" data-ps="solar_w"><span class="sdot" style="background:#f59e0b"></span>Solar</button>
         <button class="sbtn active" data-ps="home_w"><span class="sdot" style="background:#38bdf8"></span>Home</button>
         <button class="sbtn active" data-ps="plugin_w" id="sbtn-plugin" style="display:none"><span class="sdot" style="background:#a3e635"></span>Plug-in</button>
+        <button class="sbtn active" data-ps="ev_w" id="sbtn-ev" style="display:none"><span class="sdot" style="background:#f472b6"></span>EV</button>
+        <button class="sbtn active" data-ps="hp_w" id="sbtn-hp" style="display:none"><span class="sdot" style="background:#2dd4bf"></span>Heat pump</button>
         <button class="sbtn active" data-ps="battery_w"><span class="sdot" style="background:#c084fc"></span>Battery</button>
         <button class="sbtn active" data-ps="grid_w"><span class="sdot" style="background:#f87171"></span>Grid</button>
         <button class="sbtn active" id="power-soc-btn"><span class="sdot" style="background:#fbbf24"></span>Battery %</button>
@@ -2335,6 +2368,24 @@ function _efPlugin(d) {
   if (!d || !d.ecoflow_enabled) return 0;
   const w = d.plugin_w;
   return (w === null || w === undefined) ? 0 : w;
+}
+
+// EV charger and heat pump (#62): both are already inside Home, so they are
+// shown as a split of it, never added on. A part is listed only while its
+// source is enabled and its reading is known.
+function _renderHomeSplit(d, homeTotal) {
+  const el = $('v-home-split');
+  const evb = $('sbtn-ev'), hpb = $('sbtn-hp');
+  if (evb) evb.style.display = d.ev_enabled ? '' : 'none';
+  if (hpb) hpb.style.display = d.heat_pump_enabled ? '' : 'none';
+  if (!el) return;
+  const parts = [];
+  if (d.ev_enabled && d.ev_w != null && d.ev_w >= 20)        parts.push('EV ' + fmtW(d.ev_w));
+  if (d.heat_pump_enabled && d.hp_w != null && d.hp_w >= 20) parts.push('Heat pump ' + fmtW(d.hp_w));
+  el.style.display = parts.length ? '' : 'none';
+  el.textContent = parts.join(' · ');
+  el.title = parts.length ? 'Part of the Home figure. Everything else: ' +
+    fmtW(Math.max(0, homeTotal - (d.ev_w || 0) - (d.hp_w || 0))) : '';
 }
 
 // ── Flow routing ────────────────────────────────────────────────────────────
@@ -2571,6 +2622,8 @@ function applyData(d) {
   const solarOn = solarTotal  > 20;
   const batOn   = d.battery_w > 20;
   const gridOn  = d.grid_w    > 20;
+
+  _renderHomeSplit(d, homeTotal);
 
   // Solar
   styleRing('r-solar', '#f59e0b', solarOn);
@@ -4572,6 +4625,20 @@ async function loadSettings() {
     $('s-ef-ak').placeholder = _efSet;
     $('s-ef-sk').placeholder = _efSet;
     $('s-ef-status').textContent = s.ecoflow_enabled ? (s.ecoflow_status || '') : '';
+    $('s-ev-enabled').checked = !!s.ev_enabled;
+    $('s-ev-serial').value = s.ev_hub_serial || '';
+    $('s-ev-key').value = '';
+    $('s-ev-key').placeholder = s.ev_configured ? 'Key is set — paste new key to change' : 'Paste API key';
+    $('s-ev-status').style.color = '';
+    $('s-ev-status').textContent = s.ev_enabled ? (s.ev_status === 'ok' ? '✓ Reading' : (s.ev_status || '')) : '';
+    $('s-hp-enabled').checked = !!s.hp_enabled;
+    $('s-hp-url').value = s.hp_emoncms_url || '';
+    $('s-hp-input').value = s.hp_input || '';
+    $('s-hp-key').value = '';
+    $('s-hp-key').placeholder = s.hp_configured ? 'Key is set — paste new key to change' : 'Paste read API key';
+    $('s-hp-status').style.color = '';
+    $('s-hp-status').textContent = s.hp_enabled ? (s.hp_status === 'ok' ? '✓ Reading' : (s.hp_status || '')) : '';
+    $('s-hp-cands').style.display = 'none';
     $('s-axle-enabled').checked = !!s.axle_enabled;
     $('s-axle-token').value = '';
     $('s-axle-token').placeholder = s.axle_configured ? 'Token is set — paste new token to change' : 'Paste token';
@@ -4716,6 +4783,58 @@ async function ecoflowTest() {
     st.style.color = '#f87171';
     st.textContent = 'Could not reach EcoFlow';
   }
+}
+
+// EV charger and heat pump tests (#62). Each saves just its own connection
+// fields first (never the enable switch), so test works before the first save.
+async function _loadTestSave(body) {
+  const r = await fetch('/api/settings', {method:'POST', headers:_settHeaders(), body: JSON.stringify(body)});
+  const j = await r.json().catch(() => ({ok:false, error:'Unexpected reply'}));
+  if (!j.ok) throw new Error(j.error || 'Could not save');
+}
+
+async function evTest() {
+  const st = $('s-ev-status');
+  st.style.color = ''; st.textContent = 'Checking…';
+  try {
+    const body = {ev_hub_serial: $('s-ev-serial').value.trim()};
+    const key = $('s-ev-key').value.trim();
+    if (key) body.ev_api_key = key;
+    await _loadTestSave(body);
+    $('s-ev-key').value = '';
+    const j = await (await fetch('/api/ev/test', {method:'POST', headers:_settHeaders()})).json();
+    if (!j.ok) { st.style.color = '#f87171'; st.textContent = j.error || 'Failed'; return; }
+    st.style.color = '#4ade80';
+    st.textContent = `✓ Zappi found: ${fmtW(j.power_w)} now, ${j.plug || 'state unknown'}` +
+                     (j.mode ? `, ${j.mode} mode` : '');
+  } catch(e) { st.style.color = '#f87171'; st.textContent = e.message || 'Could not reach myenergi'; }
+}
+
+async function hpTest() {
+  const st = $('s-hp-status'), box = $('s-hp-cands');
+  st.style.color = ''; st.textContent = 'Checking…'; box.style.display = 'none';
+  try {
+    const body = {hp_emoncms_url: $('s-hp-url').value.trim(), hp_input: $('s-hp-input').value.trim()};
+    const key = $('s-hp-key').value.trim();
+    if (key) body.hp_api_key = key;
+    await _loadTestSave(body);
+    $('s-hp-key').value = '';
+    const j = await (await fetch('/api/heatpump/test', {method:'POST', headers:_settHeaders()})).json();
+    if (!j.ok) { st.style.color = '#f87171'; st.textContent = j.error || 'Failed'; return; }
+    if (j.input && j.power_w != null) {
+      st.style.color = '#4ade80'; st.textContent = `✓ ${j.input}: ${fmtW(j.power_w)} now`;
+    } else {
+      st.style.color = j.error ? '#f87171' : ''; st.textContent = j.error || 'Connected. Pick the power input below.';
+    }
+    const c = j.candidates || [];
+    if (c.length) {
+      box.innerHTML = 'Power inputs (tap to use): ' + c.map(x =>
+        `<a href="#" data-in="${_esc(x.input)}" style="color:var(--text);margin-right:10px">${_esc(x.input)} (${_esc(fmtW(x.value || 0))})</a>`).join('');
+      box.querySelectorAll('a[data-in]').forEach(a => a.addEventListener('click', ev => {
+        ev.preventDefault(); $('s-hp-input').value = a.dataset.in; hpTest(); }));
+      box.style.display = '';
+    }
+  } catch(e) { st.style.color = '#f87171'; st.textContent = e.message || 'Could not reach EmonCMS'; }
 }
 
 function _axleShowState(s) {
@@ -4918,6 +5037,13 @@ async function _doSaveSettings(msgEl) {
     ecoflow_access_key:   $('s-ef-ak').value.trim(),
     ecoflow_secret_key:   $('s-ef-sk').value.trim(),
     ecoflow_serial:       $('s-ef-sn').value.trim(),
+    ev_enabled:           $('s-ev-enabled').checked,
+    ev_hub_serial:        $('s-ev-serial').value.trim(),
+    ev_api_key:           $('s-ev-key').value.trim(),
+    hp_enabled:           $('s-hp-enabled').checked,
+    hp_emoncms_url:       $('s-hp-url').value.trim(),
+    hp_api_key:           $('s-hp-key').value.trim(),
+    hp_input:             $('s-hp-input').value.trim(),
     axle_enabled:         $('s-axle-enabled').checked,
     axle_token:           $('s-axle-token').value.trim(),
     axle_min_soc:         parseInt($('s-axle-minsoc').value) || 20,
@@ -5892,7 +6018,7 @@ const _PPL = 36, _PPR = 34, _PPT = 10, _PPB = 22;  // chart margin constants (sh
 let powerMode    = false;
 let powerData    = [];
 let _powerDay    = '';
-let powerActive  = new Set(['solar_w','home_w','battery_w','grid_w','plugin_w']);
+let powerActive  = new Set(['solar_w','home_w','battery_w','grid_w','plugin_w','ev_w','hp_w']);
 let powerShowSoc = true;
 // Grid voltage/frequency share the right-hand axis with battery %, so they are
 // mutually exclusive - two different units on one axis would be unreadable.
@@ -5917,6 +6043,10 @@ const POWER_SERIES = [
   // STREAM is offline every night) must stay visible rather than reading as
   // zero generation from the main array.
   { key:'plugin_w',  colorPos:'#a3e635', colorNeg:null,      posLbl:null,          negLbl:null       },
+  // EV charger and heat pump (#62) are PARTS of Home, drawn as their own lines
+  // under it. Gaps (source offline) stay gaps rather than reading as zero.
+  { key:'ev_w',      colorPos:'#f472b6', colorNeg:null,      posLbl:null,          negLbl:null       },
+  { key:'hp_w',      colorPos:'#2dd4bf', colorNeg:null,      posLbl:null,          negLbl:null       },
   { key:'battery_w', colorPos:'#c084fc', colorNeg:'#818cf8', posLbl:'Discharging', negLbl:'Charging' },
   { key:'grid_w',    colorPos:'#f87171', colorNeg:'#f87171', posLbl:'Export',      negLbl:'Import'   },
 ];
@@ -6406,6 +6536,8 @@ function drawPowerChart() {
       const v = d[s.key] || 0;
       let label = s.key === 'solar_w'   ? 'Solar'
                 : s.key === 'plugin_w'  ? 'Plug-in'
+                : s.key === 'ev_w'      ? 'EV'
+                : s.key === 'hp_w'      ? 'Heat pump'
                 : s.key === 'home_w'    ? 'Home'
                 : s.key === 'battery_w' ? (v<0 ? 'Charging' : v>0 ? 'Discharging' : 'Battery')
                 :                         (v<0 ? 'Importing' : v>0 ? 'Exporting' : 'Grid');
