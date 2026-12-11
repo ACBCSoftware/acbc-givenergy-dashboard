@@ -1,111 +1,190 @@
-r"""Unit tests for the Year in Review annual cost projection (#53 follow-up,
-v3.2).
+r"""Unit tests for the Year in Review annual cost projection.
 
-Background: `_project_year_totals` used to scale the actual recorded £
-import/export totals up to a full year by the SAME ratio as the kWh override
-(or curve estimate). That works fine once real data spans a representative
-mix of the year, but early in an install's life the only real data recorded
-can be a lopsided slice (e.g. entirely mid-summer for a fresh solar+battery
-install). Extrapolating that slice's favourable £/kWh ratio across the whole
-year produced an overly optimistic full-year estimate (predicting a net
-EARNING) that contradicted a full multi-month tariff history, since a
-solar/battery household's cost efficiency is much worse in winter than summer
-in a way plain kWh scaling doesn't capture.
+History:
+- v3.2 (#53 follow-up): scaling the recorded days' own £/kWh ratio up to a
+  full year turned a summer-only install into a projected net EARNER. The fix
+  netted the seasonal curves' monthly solar against consumption for days not
+  yet recorded (`_remaining_import_export_kwh`).
+- Dec 2026 (tester feedback): that curve netting priced winter as pure import
+  at the all-day average rate with no export, blind to a battery charging in
+  the cheap window and exporting in the evening, so a Flux household's
+  December came out too dear. The remaining days now use, in order: the same
+  date last year scaled by this year's change, the household's own recent
+  per-day import and export, and only then the curves. Today is still
+  part-way through, so it is estimated rather than counted as "to date".
 
-First fix tried: cost ALL remaining kWh at the plain average import rate, as
-if zero further solar offset applied. Too conservative in the other
-direction, and physically incoherent -- it double-counted the same
-unrecorded solar as both "doesn't reduce import" and "fully exported".
-
-Actual fix (`_remaining_import_export_kwh`): net the seasonal curves' monthly
-solar against monthly consumption for days not yet recorded -- that month's
-solar first offsets that month's consumption, only the shortfall becomes
-import, only the surplus becomes export. Winter nets mostly to import,
-shoulder months (Apr/Sep) net mostly to export -- the real asymmetry, using
-curves already in the code, no new data needed.
-
-Run:  venv\Scripts\python.exe tests\test_year_projection.py
-   or: venv\Scripts\python.exe -m pytest tests\test_year_projection.py
+Run: venv\Scripts\python.exe -m pytest tests\test_year_projection.py
 """
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import dashboard_server as ds  # noqa: E402
 
+_PATCHED = ("DB_PATH", "TARIFF_SOURCE", "TARIFF_TOU", "TARIFF_IMPORT_P",
+            "TARIFF_EXPORT_P", "TARIFF_STANDING_P", "YR_CONSUMPTION_OVERRIDE_KWH",
+            "YR_SOLAR_OVERRIDE_KWH", "datetime")
+
+
+@pytest.fixture
+def db(tmp_path):
+    saved = {k: getattr(ds, k) for k in _PATCHED}
+    ds.DB_PATH = tmp_path / "history.db"
+    ds.init_db()
+    ds.YR_CONSUMPTION_OVERRIDE_KWH = 0.0
+    ds.YR_SOLAR_OVERRIDE_KWH = 0.0
+    yield
+    for k, v in saved.items():
+        setattr(ds, k, v)
+
 
 def _set_flat_tariff(import_p, export_p, standing_p=0.0):
-    ds.TARIFF_SOURCE   = "manual"
-    ds.TARIFF_TOU      = []
-    ds.TARIFF_IMPORT_P = import_p
-    ds.TARIFF_EXPORT_P = export_p
+    ds.TARIFF_SOURCE     = "manual"
+    ds.TARIFF_TOU        = []
+    ds.TARIFF_IMPORT_P   = import_p
+    ds.TARIFF_EXPORT_P   = export_p
     ds.TARIFF_STANDING_P = standing_p
 
 
-def _summer_days(n, start="2026-06-01"):
-    """n consecutive YYYY-MM-DD strings starting at `start`, June-ish (high
-    solar, low consumption in the seasonal curve)."""
-    y, m, d = (int(x) for x in start.split("-"))
-    base = datetime(y, m, d)
-    from datetime import timedelta
+def _days(start, n):
+    base = datetime.strptime(start, "%Y-%m-%d")
     return [(base + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(n)]
 
 
-def test_summer_only_data_does_not_flip_year_to_net_earning():
-    """Regression for the exact bug reported: ~70 real days entirely in
-    summer, with annual kWh overrides set (as Andi's install had), must not
-    extrapolate summer's favourable £/kWh ratio into a net-earning full-year
-    prediction when the household's own tariff clearly implies a net cost."""
+def _add(days, s=0.0, gi=0.0, go=0.0, imp=0.0, exp=0.0, costs=True):
+    """daily_totals rows (home = s + gi - go) plus their daily_costs rows."""
+    with ds._db() as conn:
+        for d in days:
+            conn.execute("INSERT OR REPLACE INTO daily_totals (day, last_ts, s, gi, go_) "
+                         "VALUES (?,0,?,?,?)", (d, s, gi, go))
+            if costs:
+                conn.execute("INSERT OR REPLACE INTO daily_costs "
+                             "(date, import_cost_p, export_income_p, standing_charge_p) "
+                             "VALUES (?,?,?,0)", (d, imp, exp))
+        conn.commit()
+
+
+def _freeze(when):
+    real = ds.datetime
+
+    class _Fixed(real):
+        @classmethod
+        def now(cls, tz=None):
+            return when
+    ds.datetime = _Fixed
+
+
+def _project(year, now):
+    """Run the projection the way _year_review_data does, on the test DB."""
+    _freeze(now)
+    with ds._db() as conn:
+        rows = list(conn.execute("SELECT day, s, gi, go_, bc, bd, p FROM daily_totals "
+                                 "WHERE day LIKE ? ORDER BY day", (f"{year}-%",)))
+
+    def home(r):
+        return max(0.0, (r["s"] or 0) + (r["p"] or 0) + (r["gi"] or 0) + (r["bd"] or 0)
+                   - (r["go_"] or 0) - (r["bc"] or 0))
+    solar = sum((r["s"] or 0) + (r["p"] or 0) for r in rows)
+    return ds._project_year_totals(year, rows, solar, home)
+
+
+def test_rest_of_december_uses_recent_daily_cost(db):
+    """The reported case: a whole year recorded, December partly done, no
+    last-year data. The rest of December must be priced at the household's
+    own recent import AND export per day - not the curve's winter netting,
+    which gave December no export at all."""
+    _set_flat_tariff(import_p=25.0, export_p=15.0)
+    _add(_days("2026-01-01", 344), s=2.0, gi=8.0, imp=300.0, exp=200.0)  # to 10 Dec
+    r = _project(2026, datetime(2026, 12, 11, 15, 0))
+    # 344 recorded days + 21 remaining (11-31 Dec, today included) at 100p net.
+    assert r["net_cost_p"] == pytest.approx(344 * 100 + 21 * 100)
+    assert r["has_enough_data"] is True
+
+
+def test_today_is_estimated_not_counted(db):
+    """Today's part-day must not be counted in the to-date figures: its
+    evening export has not happened yet. It is estimated like any other
+    remaining day, so a lopsided part-day changes nothing."""
+    _set_flat_tariff(import_p=25.0, export_p=15.0)
+    _add(_days("2026-01-01", 344), s=2.0, gi=8.0, imp=300.0, exp=200.0)
+    before = _project(2026, datetime(2026, 12, 11, 15, 0))["net_cost_p"]
+    _add(["2026-12-11"], s=1.0, gi=20.0, imp=900.0, exp=0.0)   # morning: imports only
+    after = _project(2026, datetime(2026, 12, 11, 15, 0))["net_cost_p"]
+    assert after == pytest.approx(before)
+
+
+def test_last_year_same_dates_scaled_by_this_year(db):
+    """With last year on record, the remaining days are last year's same
+    dates scaled by how the recent window compares with a year earlier -
+    import and export each by their own ratio."""
+    _set_flat_tariff(import_p=25.0, export_p=15.0)
+    _add(_days("2025-01-01", 365), s=2.0, gi=8.0, imp=200.0, exp=100.0)
+    _add(_days("2026-01-01", 344), s=2.0, gi=8.0, imp=300.0, exp=120.0)
+    r = _project(2026, datetime(2026, 12, 11, 15, 0))
+    # Ratios: import 300/200 = 1.5, export 120/100 = 1.2.
+    remaining = 21 * (200 * 1.5 - 100 * 1.2)
+    assert r["net_cost_p"] == pytest.approx(344 * 180 + remaining)
+
+
+def test_ratio_is_clamped(db):
+    _set_flat_tariff(import_p=25.0, export_p=15.0)
+    _add(_days("2025-01-01", 365), s=2.0, gi=8.0, imp=50.0, exp=0.0)
+    _add(_days("2026-01-01", 344), s=2.0, gi=8.0, imp=500.0, exp=0.0)
+    r = _project(2026, datetime(2026, 12, 11, 15, 0))
+    # 500/50 = 10x is clamped to 2x.
+    assert r["net_cost_p"] == pytest.approx(344 * 500 + 21 * 50 * ds._YR_RATIO_MAX)
+
+
+def test_home_and_solar_use_last_year_for_remaining_days(db):
+    _set_flat_tariff(import_p=25.0, export_p=15.0)
+    _add(_days("2025-01-01", 365), s=3.0, gi=7.0)
+    _add(_days("2026-01-01", 344), s=2.0, gi=8.0)
+    r = _project(2026, datetime(2026, 12, 11, 15, 0))
+    assert r["annual_solar_kwh"] == pytest.approx(round(344 * 2 + 21 * 3))
+    assert r["annual_home_kwh"]  == pytest.approx(round(365 * 10))
+
+
+def test_annual_never_below_year_to_date(db):
+    """An override (or a curve estimate) below what has already happened
+    this year must not be shown: the annual figure is at least the total so
+    far, today's part included."""
+    _set_flat_tariff(import_p=25.0, export_p=15.0)
+    ds.YR_CONSUMPTION_OVERRIDE_KWH = 1000.0
+    ds.YR_SOLAR_OVERRIDE_KWH = 100.0
+    _add(_days("2026-01-01", 345), s=2.0, gi=8.0)
+    r = _project(2026, datetime(2026, 12, 11, 15, 0))
+    assert r["annual_home_kwh"]  == 345 * 10
+    assert r["annual_solar_kwh"] == 345 * 2
+
+
+def test_summer_only_data_does_not_flip_year_to_net_earning(db):
+    """v3.2 regression, kept: ~70 real days entirely in summer, with annual
+    kWh overrides set, no last year. The days near today take the summer
+    per-day rate (a small earning), but the rest of the year must still be
+    priced from the curves, not at a summer rate, so the household's tariff
+    still gives a moderate net COST for the year."""
     _set_flat_tariff(import_p=24.2, export_p=11.8, standing_p=56.3373)
     ds.YR_CONSUMPTION_OVERRIDE_KWH = 5124.0
     ds.YR_SOLAR_OVERRIDE_KWH       = 4435.0
+    # 21.7 kWh solar, 11.2 kWh home a day; cheap to run, big export.
+    _add(_days("2026-06-01", 69), s=21.7, go=10.5, imp=5762.6 / 69, exp=22069.9 / 69)
+    r = _project(2026, datetime(2026, 8, 9, 12, 0))
+    net_gbp = r["net_cost_p"] / 100
+    assert 250 < net_gbp < 550, f"expected a moderate net cost, got £{net_gbp:.2f}"
 
-    days = _summer_days(69)
-    daily_rows = [{"day": d, "s": 21.7} for d in days]   # ~1500 kWh solar / 69 days
-    total_solar = sum(r["s"] for r in daily_rows)
 
-    def home_fn(r):
-        return 11.2   # ~772 kWh consumption / 69 days, matches the reported case
-
-    # Recorded days were cheap to run (lots of self-consumed solar): small
-    # actual import cost, large actual export income -- exactly the lopsided
-    # slice that broke the old ratio-based scaling.
-    actual = {"import_cost_p": 5762.6, "export_income_p": 22069.9}
-    orig = ds._get_costs_for_period
-    ds._get_costs_for_period = lambda period_type, period_key: actual
-    try:
-        year = days[0][:4]
-        # Force "current year" path regardless of when the test runs.
-        real_now = ds.datetime
-        class _FixedNow(real_now):
-            @classmethod
-            def now(cls):
-                return real_now(int(year), 7, 1)
-        ds.datetime = _FixedNow
-        try:
-            result = ds._project_year_totals(int(year), daily_rows, total_solar, home_fn)
-        finally:
-            ds.datetime = real_now
-    finally:
-        ds._get_costs_for_period = orig
-
-    assert result["has_enough_data"] is True
-    # The core assertion: a household whose real tariff averages a much
-    # higher import rate than export rate must not be projected as a net
-    # EARNER for the year just because the only recorded days were sunny --
-    # but nor should it swing to an implausible extreme just because none of
-    # the unrecorded months get any solar credit at all. Hand-verified
-    # against the real Pi data this scenario is drawn from: netting lands at
-    # +£405.86 (vs the old bug's -£59.81 and the too-pessimistic +£747.82
-    # tried and rejected in between).
-    net_cost_gbp = result["net_cost_p"] / 100
-    assert 300 < net_cost_gbp < 550, (
-        f"expected a moderate net COST for the year (~£406), got £{net_cost_gbp:.2f} "
-        "-- either the old optimistic-extrapolation bug or the zero-solar-credit "
-        "overcorrection may be back"
-    )
+def test_no_recent_data_falls_back_to_curve(db):
+    """If the last few weeks hold too few complete days (downtime), the
+    remaining days come from the curves, as before."""
+    _set_flat_tariff(import_p=20.0, export_p=10.0)
+    _add(_days("2026-06-01", 30), s=10.0, gi=0.0, go=5.0, imp=100.0, exp=200.0)
+    r = _project(2026, datetime(2026, 9, 1, 12, 0))   # last data 30 Jun
+    assert r["annual_solar_kwh"] > 300           # scaled up via the curve
+    assert r["net_cost_p"] is not None
 
 
 def test_remaining_import_export_nets_solar_against_consumption():
@@ -128,49 +207,19 @@ def test_remaining_import_export_nets_solar_against_consumption():
 
     # Recording every month EXCEPT December leaves only December "remaining"
     # -- isolates that one month's net direction.
-    from datetime import timedelta, datetime as dt
-    all_but_dec = [dt(2026, m, d).strftime("%Y-%m-%d")
+    all_but_dec = [datetime(2026, m, d).strftime("%Y-%m-%d")
                    for m in range(1, 12) for d in range(1, ds._days_in_month(2026, m) + 1)]
     dec_imp, dec_exp = ds._remaining_import_export_kwh(
         2026, all_but_dec, annual_home_kwh, annual_solar_kwh)
     assert dec_imp > 0 and dec_exp == 0
 
 
-def test_no_override_falls_back_to_curve_estimate_for_kwh():
-    """Without a manual override, annual kWh totals still come from the
-    seasonal curve -- unaffected by the cost-side rework."""
-    _set_flat_tariff(import_p=20.0, export_p=10.0, standing_p=0.0)
-    ds.YR_CONSUMPTION_OVERRIDE_KWH = 0
-    ds.YR_SOLAR_OVERRIDE_KWH       = 0
-
-    days = _summer_days(30)
-    daily_rows = [{"day": d, "s": 10.0} for d in days]
-    total_solar = 300.0
-
-    ds._get_costs_for_period = lambda period_type, period_key: {
-        "import_cost_p": 1000.0, "export_income_p": 2000.0}
-    year = days[0][:4]
-    real_now = ds.datetime
-    class _FixedNow(real_now):
-        @classmethod
-        def now(cls):
-            return real_now(int(year), 7, 1)
-    ds.datetime = _FixedNow
-    try:
-        result = ds._project_year_totals(int(year), daily_rows, total_solar, lambda r: 5.0)
-    finally:
-        ds.datetime = real_now
-
-    assert result["annual_solar_kwh"] > total_solar   # scaled up via the curve
-    assert result["net_cost_p"] is not None
-
-
-def test_avg_tou_export_rate_flat_tariff():
+def test_avg_tou_export_rate_flat_tariff(db):
     _set_flat_tariff(import_p=20.0, export_p=15.0)
     assert ds._avg_tou_export_rate() == 15.0
 
 
-def test_avg_tou_export_rate_tou_window():
+def test_avg_tou_export_rate_tou_window(db):
     ds.TARIFF_SOURCE = "manual"
     ds.TARIFF_EXPORT_P = 10.0
     ds.TARIFF_TOU = [{"start": "00:00", "end": "12:00", "rate_p": 5.0,
@@ -178,15 +227,3 @@ def test_avg_tou_export_rate_tou_window():
     rate = ds._avg_tou_export_rate()
     # Half the day at 30p export, half at the flat 10p fallback -> 20p avg.
     assert abs(rate - 20.0) < 0.01
-
-
-def _run():
-    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    for fn in fns:
-        fn()
-        print(f"  ok  {fn.__name__}")
-    print(f"\nAll {len(fns)} year-projection tests passed.")
-
-
-if __name__ == "__main__":
-    _run()

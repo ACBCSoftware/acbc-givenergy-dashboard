@@ -8649,12 +8649,69 @@ def _remaining_import_export_kwh(year: int, day_strs: list,
     return import_kwh, export_kwh
 
 
+# How the rest of the current year is estimated (tester feedback, Dec 2026).
+# The seasonal curves alone priced every remaining day by netting generic
+# monthly solar against consumption: winter came out as pure import at the
+# all-day average rate with no export at all - blind to a battery charging in
+# the cheap window and exporting in the evening, so a Flux household's
+# December was projected far too dear. Real money per day is better evidence
+# than any model of it, so in order of preference a remaining day uses:
+#   1. the same date last year, scaled by how this year compares with last
+#      year over the recent window (import and export scaled separately - net
+#      can sit near zero, where a ratio blows up);
+#   2. the household's own recent per-day import and export, for days near
+#      enough to today that the season has not moved on;
+#   3. the seasonal curves, only for days far from any real data - a fresh
+#      summer install must not price its January at a June rate.
+_YR_RECENT_DAYS     = 30          # most recent complete days that set the per-day rate
+_YR_RECENT_MIN_DAYS = 14          # fewer than this and the recent rate is not used
+_YR_RECENT_LOOKBACK = 45          # how far back to look for those days
+_YR_RECENT_REACH    = 31          # remaining days within this many days of today use it
+_YR_RATIO_MIN, _YR_RATIO_MAX = 0.5, 2.0
+
+
+def _yr_last_year(day: str):
+    """The same calendar date a year earlier; None for 29 Feb."""
+    if day[5:] == "02-29":
+        return None
+    return f"{int(day[:4]) - 1}{day[4:]}"
+
+
+def _yr_day_data(days: list, home_fn) -> dict:
+    """{day: {home, solar, imp, exp}} for those of `days` with a daily_totals
+    row. imp/exp are None where the day has no daily_costs row yet."""
+    days = sorted(set(d for d in days if d))
+    if not days:
+        return {}
+    out = {}
+    try:
+        with _db() as conn:
+            for i in range(0, len(days), 500):
+                chunk = days[i:i + 500]
+                ph = ",".join("?" * len(chunk))
+                for r in conn.execute(
+                        f"SELECT t.day, t.s, t.gi, t.go_, t.bc, t.bd, t.p, "
+                        f"c.import_cost_p AS imp, c.export_income_p AS exp "
+                        f"FROM daily_totals t LEFT JOIN daily_costs c ON c.date = t.day "
+                        f"WHERE t.day IN ({ph})", chunk):
+                    out[r["day"]] = {
+                        "home":  home_fn(r),
+                        # Same as the year review's solar: plug-in included.
+                        "solar": (r["s"] or 0) + (r["p"] or 0),
+                        "imp":   r["imp"],
+                        "exp":   r["exp"],
+                    }
+    except Exception as e:
+        log.warning("Year projection: day data read failed: %s", e)
+    return out
+
+
 def _project_year_totals(year: int, daily_rows: list, total_solar: float, home_fn) -> dict:
-    """Extend actual year-to-date totals into a full-year estimate. Every day
-    that's already happened uses its real recorded data; only the remainder
-    of the current year (the part that hasn't happened yet) gets the baked-in
-    seasonal-curve projection layered on top. A completed past year is 100%
-    real data and needs no projection at all."""
+    """Extend actual year-to-date totals into a full-year estimate. Every
+    complete day already recorded uses its real data; the rest of the year,
+    today included (it is still part-way through), is estimated - see the
+    notes above _YR_RECENT_DAYS. A completed past year is 100% real data and
+    needs no projection at all."""
     now = datetime.now()
     is_current_year = (year == now.year)
     data_days  = len(daily_rows)
@@ -8667,51 +8724,110 @@ def _project_year_totals(year: int, daily_rows: list, total_solar: float, home_f
                 "has_enough_data": data_days >= _YR_MIN_DATA_DAYS,
                 "net_cost_p": None, "savings_p": None}
 
-    actual = _get_costs_for_period("year", str(year))
-
     if not is_current_year:
-        import_p   = actual.get("import_cost_p",   0) or 0
-        export_p   = actual.get("export_income_p", 0) or 0
+        actual   = _get_costs_for_period("year", str(year))
+        import_p = actual.get("import_cost_p",   0) or 0
+        export_p = actual.get("export_income_p", 0) or 0
         return {**base, "is_final": True, "has_enough_data": True,
                 "net_cost_p":       actual.get("net_cost_p"),
                 "savings_p":        round(_yr_savings_p(total_home, import_p, export_p), 2),
                 "annual_home_kwh":  round(total_home, 0),
                 "annual_solar_kwh": round(total_solar, 0)}
 
-    if data_days < _YR_MIN_DATA_DAYS:
+    # Today is still accumulating (its evening export, say, has not happened
+    # yet), so it is not "to date" - it is estimated like any other day left.
+    today     = now.strftime("%Y-%m-%d")
+    past_rows = [r for r in daily_rows if r["day"] != today]
+    past_days = [r["day"] for r in past_rows]
+
+    if len(past_rows) < _YR_MIN_DATA_DAYS:
+        actual = _get_costs_for_period("year", str(year))
         return {**base, "is_final": False, "has_enough_data": False,
                 "net_cost_p": actual.get("net_cost_p"), "savings_p": None}
 
-    day_strs = [r["day"] for r in daily_rows]
-    w_solar  = max(_weight_for_days(_YR_SOLAR_WEIGHTS,       day_strs), 0.01)
-    w_cons   = max(_weight_for_days(_YR_CONSUMPTION_WEIGHTS, day_strs), 0.01)
+    past_home  = sum(home_fn(r) for r in past_rows)
+    past_solar = total_solar - sum((r["s"] or 0) + (r["p"] or 0)
+                                   for r in daily_rows if r["day"] == today)
 
-    annual_home_kwh  = YR_CONSUMPTION_OVERRIDE_KWH or (total_home  / w_cons)
-    annual_solar_kwh = YR_SOLAR_OVERRIDE_KWH       or (total_solar / w_solar)
+    # Curve-based annual totals: the last-resort estimate for remaining days
+    # with no real data to go on.
+    w_solar = max(_weight_for_days(_YR_SOLAR_WEIGHTS,       past_days), 0.01)
+    w_cons  = max(_weight_for_days(_YR_CONSUMPTION_WEIGHTS, past_days), 0.01)
+    curve_home  = YR_CONSUMPTION_OVERRIDE_KWH or (past_home  / w_cons)
+    curve_solar = YR_SOLAR_OVERRIDE_KWH       or (past_solar / w_solar)
 
-    # Cost for days we've actually recorded uses their real £ totals as-is.
-    # For whatever's LEFT of the year (days not yet recorded), don't
-    # extrapolate the recorded days' own £/kWh ratio -- that ratio reflects
-    # how much solar/battery already offset those specific days, which is a
-    # poor stand-in for a different, not-yet-recorded stretch of the year.
-    # Early in an install's life the only real data can be a lopsided slice
-    # (e.g. entirely mid-summer); extrapolating that slice's favourable ratio
-    # produced an overly optimistic full-year estimate (predicting a net
-    # EARNING) that contradicted a full multi-month tariff history. The
-    # opposite extreme -- assuming zero solar offset for anything unrecorded
-    # -- is just as wrong: it's overly pessimistic AND physically incoherent
-    # (the same unrecorded solar can't be both "doesn't reduce import" and
-    # "fully exported"). Instead, net the seasonal curves' monthly solar
-    # against monthly consumption for the remaining days (see
-    # _remaining_import_export_kwh) -- winter nets mostly to import, shoulder
-    # months mostly to export, matching the real asymmetry without needing
-    # new data. As real data comes to span a fuller year, "remaining" shrinks
-    # towards zero and this converges on the real figures regardless.
-    remaining_import_kwh, remaining_export_kwh = _remaining_import_export_kwh(
-        year, day_strs, annual_home_kwh, annual_solar_kwh)
+    jan1 = datetime(year, 1, 1)
+    all_days  = [(jan1 + timedelta(days=i)).strftime("%Y-%m-%d")
+                 for i in range(_days_in_year(year))]
+    past_set  = set(past_days)
+    remaining = [d for d in all_days if d not in past_set]
 
-    import_p = (actual.get("import_cost_p",   0) or 0) + remaining_import_kwh * _avg_tou_import_rate()
-    export_p = (actual.get("export_income_p", 0) or 0) + remaining_export_kwh * _avg_tou_export_rate()
+    recent_cand = [(now - timedelta(days=i)).strftime("%Y-%m-%d")
+                   for i in range(1, _YR_RECENT_LOOKBACK + 1)]
+    ly_needed = [_yr_last_year(d) for d in remaining + recent_cand]
+    ly_needed = [d for d in ly_needed if d]
+    _ensure_daily_costs(recent_cand + ly_needed)
+
+    to_date = _yr_day_data(past_days, home_fn)
+    recent  = _yr_day_data(recent_cand, home_fn)
+    ly_data = _yr_day_data(ly_needed, home_fn)
+
+    import_p = sum((v["imp"] or 0) for v in to_date.values())
+    export_p = sum((v["exp"] or 0) for v in to_date.values())
+
+    window = [d for d in recent_cand
+              if d in recent and recent[d]["imp"] is not None][:_YR_RECENT_DAYS]
+    have_recent = len(window) >= _YR_RECENT_MIN_DAYS
+    rec_imp = sum(recent[d]["imp"] for d in window) / len(window) if have_recent else 0.0
+    rec_exp = sum(recent[d]["exp"] for d in window) / len(window) if have_recent else 0.0
+
+    pairs = []
+    for d in window:
+        ly = _yr_last_year(d)
+        if ly and ly in ly_data and ly_data[ly]["imp"] is not None:
+            pairs.append((d, ly))
+
+    def _ratio(key):
+        if len(pairs) < _YR_RECENT_MIN_DAYS:
+            return 1.0
+        this = sum(recent[d][key]  for d, _ in pairs)
+        last = sum(ly_data[l][key] for _, l in pairs)
+        if last < len(pairs):     # under 1p a day last year: nothing to scale by
+            return 1.0
+        return min(max(this / last, _YR_RATIO_MIN), _YR_RATIO_MAX)
+
+    r_imp, r_exp = _ratio("imp"), _ratio("exp")
+
+    rem_home = rem_solar = 0.0
+    curve_days = set()
+    for d in remaining:
+        ly  = _yr_last_year(d)
+        lyd = ly_data.get(ly) if ly else None
+        if lyd:
+            rem_home  += lyd["home"]
+            rem_solar += lyd["solar"]
+        else:
+            rem_home  += curve_home  * _weight_for_days(_YR_CONSUMPTION_WEIGHTS, [d])
+            rem_solar += curve_solar * _weight_for_days(_YR_SOLAR_WEIGHTS,       [d])
+        if lyd and lyd["imp"] is not None:
+            import_p += lyd["imp"] * r_imp
+            export_p += (lyd["exp"] or 0) * r_exp
+        elif have_recent and abs((datetime.strptime(d, "%Y-%m-%d") - now).days) <= _YR_RECENT_REACH:
+            import_p += rec_imp
+            export_p += rec_exp
+        else:
+            curve_days.add(d)
+
+    if curve_days:
+        rec_set = [d for d in all_days if d not in curve_days]
+        c_imp, c_exp = _remaining_import_export_kwh(year, rec_set, curve_home, curve_solar)
+        import_p += c_imp * _avg_tou_import_rate()
+        export_p += c_exp * _avg_tou_export_rate()
+
+    # Never below what has already happened this year, today's part included.
+    annual_home_kwh  = max(YR_CONSUMPTION_OVERRIDE_KWH or (past_home  + rem_home),  total_home)
+    annual_solar_kwh = max(YR_SOLAR_OVERRIDE_KWH       or (past_solar + rem_solar), total_solar)
+
     # Standing charge is a flat daily fee, not seasonal -- no curve needed,
     # just the current rate across the full year.
     standing_p = TARIFF_STANDING_P * _days_in_year(year)
