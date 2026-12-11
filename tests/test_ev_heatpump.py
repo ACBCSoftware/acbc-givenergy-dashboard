@@ -257,3 +257,41 @@ def test_ev_test_route(env, monkeypatch):
     monkeypatch.setattr(ds, "_ev_read", lambda: ds._zappi_parse(ZAPPI_CHARGING))
     d = c.post("/api/ev/test").get_json()
     assert d["ok"] and d["power_w"] == 7192 and d["plug"] == "charging"
+
+
+# ── history views ─────────────────────────────────────────────────────────────
+
+def _totals(rows):
+    """Rows of (day, home-ish kWh, ev, hp) straight into the rollup. With no
+    snapshots the rollup is left as is."""
+    with ds._db() as conn:
+        conn.executemany(
+            "INSERT INTO daily_totals (day,last_ts,s,gi,go_,bc,bd,p,ev,hp) "
+            "VALUES (?,0,2,20,0,5,5,0,?,?)", [(d, ev, hp) for d, ev, hp in rows])
+        conn.commit()
+
+
+def test_history_api_carries_ev_and_hp(env):
+    _totals([("2026-10-01", 10.0, 4.0), ("2026-10-02", 0.0, 6.5)])
+    c, _ = env
+    day = c.get("/api/history?period=day").get_json()[0]
+    assert day["period"] == "2026-10-02" and day["ev_kwh"] == 0 and day["hp_kwh"] == 6.5
+    month = c.get("/api/history?period=month").get_json()[0]
+    assert month["ev_kwh"] == 10.0 and month["hp_kwh"] == 10.5
+    assert month["home_kwh"] == 44.0                     # unchanged: parts are not added on
+
+
+def test_year_review_loads(env):
+    _totals([("2026-10-01", 10.04, 4.0), ("2026-10-02", 0.0, 6.5)])
+    d = ds._year_review_data(2026)
+    assert d["loads"] == {"ev_kwh": 10.0, "hp_kwh": 10.5}
+
+
+def test_ai_energy_history_parts(env):
+    _totals([("2026-10-01", 10.0, 0.0)])
+    out = ds._mcp_energy_history({"start_date": "2026-10-01", "end_date": "2026-10-01"})
+    tot = out["total"]
+    assert tot["ev_charging_kwh"] == 10.0 and "heat_pump_kwh" not in tot
+    ds.HP_ENABLED = True
+    out = ds._mcp_energy_history({"start_date": "2026-10-01", "end_date": "2026-10-01"})
+    assert out["total"]["heat_pump_kwh"] == 0

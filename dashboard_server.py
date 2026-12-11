@@ -7497,10 +7497,10 @@ def _history_rows(period: str, offset: int, days: tuple = None) -> list:
     # (EcoFlow) energy, 0 before it was installed, kept as its own column so the
     # UI can show the split while the solar and home totals below add it in.
     _ensure_daily_totals()
-    daily_cte = "WITH daily AS (SELECT day, s, gi, go_, bc, bd, p FROM daily_totals)"
+    daily_cte = "WITH daily AS (SELECT day, s, gi, go_, bc, bd, p, ev, hp FROM daily_totals)"
     params: tuple = ()
     if days:
-        daily_cte = ("WITH daily AS (SELECT day, s, gi, go_, bc, bd, p FROM daily_totals "
+        daily_cte = ("WITH daily AS (SELECT day, s, gi, go_, bc, bd, p, ev, hp FROM daily_totals "
                      "WHERE day BETWEEN ? AND ?)")
         params, offset = tuple(days), 0
 
@@ -7512,6 +7512,8 @@ def _history_rows(period: str, offset: int, days: tuple = None) -> list:
                 ROUND(SUM(s) + SUM(p), 2) AS solar_kwh,
                 ROUND(SUM(s),   2) AS inverter_solar_kwh,
                 ROUND(SUM(p),   2) AS plugin_kwh,
+                ROUND(SUM(ev),  2) AS ev_kwh,
+                ROUND(SUM(hp),  2) AS hp_kwh,
                 ROUND(SUM(gi),  2) AS grid_in_kwh,
                 ROUND(SUM(go_), 2) AS grid_out_kwh,
                 ROUND(SUM(bc),  2) AS bat_chg_kwh,
@@ -7529,6 +7531,8 @@ def _history_rows(period: str, offset: int, days: tuple = None) -> list:
                 ROUND(s + p, 2) AS solar_kwh,
                 ROUND(s,   2) AS inverter_solar_kwh,
                 ROUND(p,   2) AS plugin_kwh,
+                ROUND(ev,  2) AS ev_kwh,
+                ROUND(hp,  2) AS hp_kwh,
                 ROUND(gi,  2) AS grid_in_kwh,
                 ROUND(go_, 2) AS grid_out_kwh,
                 ROUND(bc,  2) AS bat_chg_kwh,
@@ -7544,6 +7548,8 @@ def _history_rows(period: str, offset: int, days: tuple = None) -> list:
                 ROUND(SUM(s) + SUM(p), 2) AS solar_kwh,
                 ROUND(SUM(s),   2) AS inverter_solar_kwh,
                 ROUND(SUM(p),   2) AS plugin_kwh,
+                ROUND(SUM(ev),  2) AS ev_kwh,
+                ROUND(SUM(hp),  2) AS hp_kwh,
                 ROUND(SUM(gi),  2) AS grid_in_kwh,
                 ROUND(SUM(go_), 2) AS grid_out_kwh,
                 ROUND(SUM(bc),  2) AS bat_chg_kwh,
@@ -7560,6 +7566,8 @@ def _history_rows(period: str, offset: int, days: tuple = None) -> list:
                 ROUND(SUM(s) + SUM(p), 2) AS solar_kwh,
                 ROUND(SUM(s),   2) AS inverter_solar_kwh,
                 ROUND(SUM(p),   2) AS plugin_kwh,
+                ROUND(SUM(ev),  2) AS ev_kwh,
+                ROUND(SUM(hp),  2) AS hp_kwh,
                 ROUND(SUM(gi),  2) AS grid_in_kwh,
                 ROUND(SUM(go_), 2) AS grid_out_kwh,
                 ROUND(SUM(bc),  2) AS bat_chg_kwh,
@@ -8739,7 +8747,7 @@ def _year_review_data(year: int) -> dict:
         # column is a 'YYYY-MM-DD' string, so the year is a prefix match on the
         # primary key rather than a function over every snapshot row.
         daily_rows = list(conn.execute(
-            "SELECT day, s, gi, go_, bc, bd, p FROM daily_totals "
+            "SELECT day, s, gi, go_, bc, bd, p, ev, hp FROM daily_totals "
             "WHERE day LIKE ? ORDER BY day",
             (year_str + "-%",)
         ))
@@ -8813,6 +8821,10 @@ def _year_review_data(year: int) -> dict:
                        "trees":     round(co2_kg / _CO2_KG_PER_TREE),
                        "miles":     round(co2_kg / _CO2_KG_PER_MILE)},
         "projection": projection,
+        # EV charging and heat pump energy for the year (#62). Both are already
+        # inside the home figures above; these say how much of Home they were.
+        "loads":      {"ev_kwh": round(sum(r["ev"] or 0 for r in daily_rows), 1),
+                       "hp_kwh": round(sum(r["hp"] or 0 for r in daily_rows), 1)},
         "currency_symbol": TARIFF_CURRENCY,
     }
 
@@ -10564,7 +10576,8 @@ _MCP_INSTRUCTIONS = (
     "home's local time (UK). Use the tools for every figure and don't estimate or "
     "total numbers yourself when a tool can give them: get_energy_history already "
     "sums any date range. 'home' is the house's consumption, 'plugin' is plug-in "
-    "solar (EcoFlow) that is not wired through the inverter. If control tools are "
+    "solar (EcoFlow) that is not wired through the inverter. EV charging and heat "
+    "pump figures are parts of home, not extra to it. If control tools are "
     "listed, they change the real inverter: say what you are about to do and get the "
     "user's go-ahead first, and check get_live_status and get_schedule beforehand."
 )
@@ -10734,11 +10747,11 @@ def _mcp_energy_history(args: dict) -> dict:
     _ensure_daily_totals()
     with _db() as conn:
         rows = conn.execute(
-            "SELECT day, s, gi, go_, bc, bd, p FROM daily_totals WHERE day BETWEEN ? AND ? "
+            "SELECT day, s, gi, go_, bc, bd, p, ev, hp FROM daily_totals WHERE day BETWEEN ? AND ? "
             "ORDER BY day", (start.isoformat(), end.isoformat())).fetchall()
     costs = _mcp_day_costs([r["day"] for r in rows])
     flat = _tariff_configured() and not TARIFF_TOU
-    fields = ("s", "gi", "go_", "bc", "bd", "p", "imp", "exp", "sc")
+    fields = ("s", "gi", "go_", "bc", "bd", "p", "ev", "hp", "imp", "exp", "sc")
 
     def blank():
         return {k: 0.0 for k in fields} | {"days": 0}
@@ -10752,7 +10765,7 @@ def _mcp_energy_history(args: dict) -> dict:
         else:
             c = costs.get(r["day"], (0, 0, 0))
         for g in (groups.setdefault(_mcp_group_key(r["day"], group), blank()), total):
-            for k in ("s", "gi", "go_", "bc", "bd", "p"):
+            for k in ("s", "gi", "go_", "bc", "bd", "p", "ev", "hp"):
                 g[k] += r[k] or 0
             g["imp"] += c[0]; g["exp"] += c[1]; g["sc"] += c[2]
             g["days"] += 1
@@ -10765,6 +10778,11 @@ def _mcp_energy_history(args: dict) -> dict:
              "battery_charge_kwh": round(g["bc"], 2), "battery_discharge_kwh": round(g["bd"], 2)}
         if ECOFLOW_ENABLED or g["p"]:
             o["plugin_solar_kwh"] = round(g["p"], 2)
+        # Parts of home_kwh, not extra to it
+        if EV_ENABLED or g["ev"]:
+            o["ev_charging_kwh"] = round(g["ev"], 2)
+        if HP_ENABLED or g["hp"]:
+            o["heat_pump_kwh"] = round(g["hp"], 2)
         if _tariff_configured():
             o.update({"import_cost_p": round(g["imp"], 2), "export_income_p": round(g["exp"], 2),
                       "standing_charge_p": round(g["sc"], 2),

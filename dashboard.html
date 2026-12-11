@@ -981,6 +981,8 @@ body.tiled #yr-no-data{grid-column:1/-1}
 body.tiled .yr-stats-wrap{grid-column:1/-1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));
   gap:8px;min-height:0}
 body.tiled .yr-sec{min-height:0;gap:3px}
+body.tiled .yr-sec.yr-loads{grid-column:1/-1}
+body.tiled .yr-stats-wrap .yr-loads .yr-cards{flex-direction:row}
 body.tiled .yr-sec-title{font-size:clamp(.56rem,2.6cqh,.66rem);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 body.tiled .yr-stats-wrap .yr-cards{flex-direction:column;flex:1;min-height:0;gap:6px}
 body.tiled .yr-card{min-height:0;flex:1;padding:4px 6px;gap:2px;border-radius:10px}
@@ -2137,6 +2139,12 @@ body.tiled #hist-series-row{flex-basis:100%}
         </button>
         <button class="sbtn active" data-s="bat_dis_kwh">
           <span class="sdot" style="background:#c084fc"></span>Bat Dis
+        </button>
+        <button class="sbtn active" data-s="ev_kwh" id="hbtn-ev" style="display:none">
+          <span class="sdot" style="background:#f472b6"></span>EV
+        </button>
+        <button class="sbtn active" data-s="hp_kwh" id="hbtn-hp" style="display:none">
+          <span class="sdot" style="background:#2dd4bf"></span>Heat pump
         </button>
         <button class="sbtn active" id="hist-cost-btn">
           <span class="sdot" style="background:#34d399"></span>Costs
@@ -5441,12 +5449,16 @@ const SERIES_DEF = [
   { key:'grid_out_kwh', label:'Grid Out', color:'#4ade80' },
   { key:'bat_chg_kwh',  label:'Bat Chg',  color:'#818cf8' },
   { key:'bat_dis_kwh',  label:'Bat Dis',  color:'#c084fc' },
+  // Parts of Home (#62): only drawn when the period has some, see _histHas
+  { key:'ev_kwh',       label:'EV',        color:'#f472b6', optional:true },
+  { key:'hp_kwh',       label:'Heat pump', color:'#2dd4bf', optional:true },
 ];
+const _histHas = key => histData.some(d => (d[key] || 0) > 0);
 
 let histPeriod   = 'day';
 let histOffset   = 0;
 let histData     = [];
-let activeSeries = new Set(['solar_kwh','home_kwh','grid_in_kwh','grid_out_kwh','bat_chg_kwh','bat_dis_kwh']);
+let activeSeries = new Set(['solar_kwh','home_kwh','grid_in_kwh','grid_out_kwh','bat_chg_kwh','bat_dis_kwh','ev_kwh','hp_kwh']);
 let _showCostCard = true;
 let currentView  = 'live';
 
@@ -5542,6 +5554,9 @@ function renderHistory() {
   // The History tile has no hint line, so on a desktop the chart carries it
   $('hist-canvas').title = (dayMode && _isTiled) ? 'Click to show this day in the Power graph' : '';
 
+  // EV / heat pump buttons: shown while the integration is on or the period has some
+  $('hbtn-ev').style.display = (_histHas('ev_kwh') || (liveData && liveData.ev_enabled)) ? '' : 'none';
+  $('hbtn-hp').style.display = (_histHas('hp_kwh') || (liveData && liveData.heat_pump_enabled)) ? '' : 'none';
   drawHistChart();
   updateHistSummary();
   updateCostCard(histData.length ? (histData[0].cost || null) : null);
@@ -5610,7 +5625,7 @@ function drawHistChart() {
   canv.width = W*dpr; canv.height = H*dpr;
   c.setTransform(dpr,0,0,dpr,0,0);
 
-  const active = SERIES_DEF.filter(s => activeSeries.has(s.key));
+  const active = SERIES_DEF.filter(s => activeSeries.has(s.key) && (!s.optional || _histHas(s.key)));
 
   if (!histData.length || !active.length) {
     c.fillStyle = 'rgba(150,180,220,0.4)';
@@ -6197,6 +6212,19 @@ function _yrCard(badge, badgeCls, valText, subText, subCls, dateText, valCls) {
   </div>`;
 }
 
+// EV charging and heat pump totals for the year (#62), part of Home use.
+function _yrLoadsSec(l, icon) {
+  if (!l || !(l.ev_kwh > 0 || l.hp_kwh > 0)) return '';
+  const n = v => Math.round(v).toLocaleString() + ' kWh';
+  return `<div class="yr-sec yr-loads">
+      <div class="yr-sec-title">${icon}Inside Home</div>
+      <div class="yr-cards">
+        ${l.ev_kwh > 0 ? _yrCard('EV charging', '', n(l.ev_kwh), 'This year', '', '') : ''}
+        ${l.hp_kwh > 0 ? _yrCard('Heat pump',   '', n(l.hp_kwh), 'This year', '', '') : ''}
+      </div>
+    </div>`;
+}
+
 function _renderYearReview(d) {
   const sym = d.currency_symbol || '£';
   if (!d.data_days) {
@@ -6266,6 +6294,7 @@ function _renderYearReview(d) {
         ${hw ? _yrCard('Highest demand','bad',  hw.kwh+' kWh', 'Most used day',  'cost', _yrFmtDate(hw.date)) : ''}
       </div>
     </div>
+    ${_yrLoadsSec(d.loads, _icBolt)}
   </div>`;
 
   // Carbon offset badge
