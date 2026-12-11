@@ -8750,7 +8750,9 @@ def _project_year_totals(year: int, daily_rows: list, total_solar: float, home_f
                                    for r in daily_rows if r["day"] == today)
 
     # Curve-based annual totals: the last-resort estimate for remaining days
-    # with no real data to go on.
+    # with no real data to go on. A user's annual override stands in for the
+    # curve here and ONLY here - it fills the days that have no real data, so
+    # once a full year of real data exists it no longer affects anything.
     w_solar = max(_weight_for_days(_YR_SOLAR_WEIGHTS,       past_days), 0.01)
     w_cons  = max(_weight_for_days(_YR_CONSUMPTION_WEIGHTS, past_days), 0.01)
     curve_home  = YR_CONSUMPTION_OVERRIDE_KWH or (past_home  / w_cons)
@@ -8825,8 +8827,8 @@ def _project_year_totals(year: int, daily_rows: list, total_solar: float, home_f
         export_p += c_exp * _avg_tou_export_rate()
 
     # Never below what has already happened this year, today's part included.
-    annual_home_kwh  = max(YR_CONSUMPTION_OVERRIDE_KWH or (past_home  + rem_home),  total_home)
-    annual_solar_kwh = max(YR_SOLAR_OVERRIDE_KWH       or (past_solar + rem_solar), total_solar)
+    annual_home_kwh  = max(past_home  + rem_home,  total_home)
+    annual_solar_kwh = max(past_solar + rem_solar, total_solar)
 
     # Standing charge is a flat daily fee, not seasonal -- no curve needed,
     # just the current rate across the full year.

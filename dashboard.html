@@ -1548,7 +1548,7 @@ body.tiled #hist-series-row{flex-basis:100%}
       </div>
       <div class="sett-section">
         <div class="sett-heading">Year in Review Projection</div>
-        <div class="sett-hint">The Estimated Annual Cost and Solar/Battery Savings tiles on Year in Review use your real data so far this year, plus a generic seasonal curve to estimate the rest. If you know your actual annual usage (e.g. from a bill), enter it here to use that instead of the auto-estimate. Leave blank to let it auto-estimate.</div>
+        <div class="sett-hint">The Estimated Annual Cost and Solar/Battery Savings tiles on Year in Review use your real data first: this year so far, then last year's same dates. Only days with no real data are estimated, from a generic seasonal curve. If you know your actual annual usage (e.g. from a bill), enter it here to use it for those days instead. Once you have a full year of data these figures are no longer needed. Leave blank to let it auto-estimate.</div>
         <div class="sett-row"><label>Annual consumption (kWh)</label><input id="s-yr-consumption" type="number" min="0" step="1" placeholder="auto-estimated"></div>
         <div class="sett-row"><label>Annual solar generation (kWh)</label><input id="s-yr-solar" type="number" min="0" step="1" placeholder="auto-estimated"></div>
       </div>

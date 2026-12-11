@@ -149,16 +149,46 @@ def test_home_and_solar_use_last_year_for_remaining_days(db):
 
 
 def test_annual_never_below_year_to_date(db):
-    """An override (or a curve estimate) below what has already happened
-    this year must not be shown: the annual figure is at least the total so
-    far, today's part included."""
+    """Today is estimated, not counted, so a heavy part-day could leave the
+    estimate below what has already happened. The annual figure is at least
+    the total so far, today's part included."""
     _set_flat_tariff(import_p=25.0, export_p=15.0)
-    ds.YR_CONSUMPTION_OVERRIDE_KWH = 1000.0
-    ds.YR_SOLAR_OVERRIDE_KWH = 100.0
-    _add(_days("2026-01-01", 345), s=2.0, gi=8.0)
-    r = _project(2026, datetime(2026, 12, 11, 15, 0))
-    assert r["annual_home_kwh"]  == 345 * 10
-    assert r["annual_solar_kwh"] == 345 * 2
+    _add(_days("2026-01-01", 30), s=2.0, gi=8.0)
+    _add(["2026-01-31"], s=40000.0, gi=60000.0)    # today, far above any estimate
+    r = _project(2026, datetime(2026, 1, 31, 15, 0))
+    assert r["annual_home_kwh"]  == 30 * 10 + 100000
+    assert r["annual_solar_kwh"] == 30 * 2 + 40000
+
+
+def test_override_ignored_once_a_full_year_is_real(db):
+    """The annual overrides only stand in for days with no real data. With
+    this year so far plus last year's same dates covering every remaining
+    day, the real figures are used and the overrides change nothing."""
+    _set_flat_tariff(import_p=25.0, export_p=15.0)
+    _add(_days("2025-01-01", 365), s=3.0, gi=7.0, imp=200.0, exp=100.0)
+    _add(_days("2026-01-01", 344), s=2.0, gi=8.0, imp=200.0, exp=100.0)
+    now = datetime(2026, 12, 11, 15, 0)
+    real = _project(2026, now)
+    ds.YR_CONSUMPTION_OVERRIDE_KWH = 9999.0
+    ds.YR_SOLAR_OVERRIDE_KWH = 9999.0
+    over = _project(2026, now)
+    assert over == real
+    assert over["annual_home_kwh"] == 365 * 10
+
+
+def test_override_fills_days_without_real_data(db):
+    """With only a summer slice recorded and no last year, most of the year
+    has no real data, so the override (not the curve's guess) sets it."""
+    _set_flat_tariff(import_p=25.0, export_p=15.0)
+    _add(_days("2026-06-01", 30), s=20.0, go=10.0, imp=50.0, exp=300.0)
+    now = datetime(2026, 7, 1, 12, 0)
+    curve = _project(2026, now)["annual_home_kwh"]
+    ds.YR_CONSUMPTION_OVERRIDE_KWH = 5000.0
+    over = _project(2026, now)["annual_home_kwh"]
+    assert over != curve
+    # 30 real June days at 10 kWh, the other 335 days from the 5000 kWh shape.
+    june_share = ds._YR_CONSUMPTION_WEIGHTS[5]
+    assert over == pytest.approx(round(300 + 5000 * (1 - june_share)), abs=1)
 
 
 def test_summer_only_data_does_not_flip_year_to_net_earning(db):

@@ -132,13 +132,13 @@ evening_reserve_kwh = 3.0
 minimum_soc         = 20
 
 [year_projection]
-; Optional overrides for the Year in Review "Estimated Annual Electricity
-; Cost" and "Solar & battery savings" tiles. Left blank/0, the app
-; auto-estimates your full-year totals from real data so far this year plus
-; a generic seasonal curve. If you know your real annual figures (e.g. from
-; a bill or EPC -- useful if you've only just installed the app), set them
-; here to override the auto-estimate for both the kWh totals and the cost
-; projection.
+; Optional figures for the Year in Review "Estimated Annual Electricity
+; Cost" and "Solar & battery savings" tiles. The projection always uses real
+; data first: this year so far, then last year's same dates. Only days with
+; no real data are estimated, from a generic seasonal curve. If you know your
+; real annual figures (e.g. from a bill or EPC -- useful if you've only just
+; installed the app), set them here and they are used for those days instead
+; of the curve. Once a full year of real data exists they have no effect.
 consumption_kwh_override = 0
 solar_kwh_override       = 0
 
