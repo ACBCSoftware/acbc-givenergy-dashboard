@@ -68,6 +68,12 @@ emoncms_url =
 api_key     =
 input       =
 
+[home]
+; Show the Home figure with the EV charger and heat pump taken off (Live, Power
+; and History). Display only: costs, Year in Review and the AI tools keep the
+; full Home figure. yes / no.
+exclude_ev_heat_pump = no
+
 [backup]
 ; Automatic daily database backup (gzipped, kept for keep_days then pruned).
 ; Stored in the "backups" folder next to this file, unless path is set.

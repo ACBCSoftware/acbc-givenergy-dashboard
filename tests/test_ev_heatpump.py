@@ -34,7 +34,7 @@ def emon_inputs(value=774.2, age=5):
 
 _PATCHED = ("_CONFIG_PATH", "_authorised", "DB_PATH", "EV_ENABLED", "EV_HUB_SERIAL", "EV_API_KEY",
             "HP_ENABLED", "HP_EMONCMS_URL", "HP_API_KEY", "HP_INPUT", "_myenergi_host",
-            "_emoncms_inputs")
+            "_emoncms_inputs", "HOME_EXCLUDES_LOADS")
 
 
 @pytest.fixture
@@ -228,6 +228,36 @@ def test_live_api_with_ev_and_heat_pump(env, monkeypatch):
     monkeypatch.setattr(ds, "_axle_event", None)
     r = client.get("/api/data")
     assert r.status_code == 200 and r.get_json()["ev_w"] == 7130
+
+
+def test_hourly_rows_carry_parts(env):
+    """The hourly bars get EV and heat pump kWh per hour, so the "Home without
+    EV and heat pump" setting can take them off there too. They add up to the
+    day's figure, and a day with no readings gets no extra keys."""
+    ds._ev.ok(7200, {})
+    day = "2026-10-01"
+    t0 = int(time.mktime(time.strptime(day + " 10:00", "%Y-%m-%d %H:%M")))
+    for i in range(0, 2 * 3600 + 60, 60):                       # 10:00 to 12:00
+        ds._log_snapshot(_snap(t0 + i))
+    hours = ds._hourly_rows(day)
+    # The first reading has nothing before it, so 10:00-11:00 holds 59 minutes.
+    assert hours[10]["ev_kwh"] == pytest.approx(7.2 * 59 / 60, rel=0.01)
+    assert hours[11]["ev_kwh"] == pytest.approx(7.2, rel=0.01)
+    assert hours[9]["ev_kwh"] == 0 and "hp_kwh" not in hours[10]
+    assert sum(h["ev_kwh"] for h in hours) == pytest.approx(ds._load_kwh_for_day("ev_w", day), rel=0.001)
+    assert "ev_kwh" not in ds._hourly_rows("2026-10-02")[10]
+
+
+def test_home_excludes_loads_setting(env, monkeypatch):
+    c, cfgp = env
+    monkeypatch.setattr(ds, "_cached", {"home_w": 9000})
+    assert c.get("/api/data").get_json()["home_excludes_loads"] is False
+    r = c.post("/api/settings", json={"home_excludes_loads": True})
+    assert r.status_code == 200
+    assert "exclude_ev_heat_pump = yes" in cfgp.read_text()
+    assert c.get("/api/settings").get_json()["home_excludes_loads"] is True
+    d = c.get("/api/data").get_json()
+    assert d["home_excludes_loads"] is True and d["home_w"] == 9000   # raw either way
 
 
 def test_settings_validate(env):

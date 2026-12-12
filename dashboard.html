@@ -1731,6 +1731,14 @@ body.tiled #hist-series-row{flex-basis:100%}
         <div id="s-hp-cands" style="display:none;margin-top:6px;font-size:.78rem"></div>
       </div>
 
+      <div class="sett-section">
+        <div class="sett-heading">Home Figure</div>
+        <div class="sett-hint">Home normally includes everything the house uses, the EV charger and heat pump too. Turn this on to show Home with them taken off, on the Live card, the Power graph and History. Costs, Year in Review and the AI tools still use the full figure.</div>
+        <div class="sett-row"><label>Show Home without EV and heat pump</label>
+          <label class="sw"><input id="s-home-excl" type="checkbox"><span class="track"></span></label>
+        </div>
+      </div>
+
       <button class="sett-save-btn" id="sett-save-inverter">Save Settings</button>
       <div id="sett-msg-inverter" class="sett-msg"></div>
     </div>
@@ -2389,9 +2397,38 @@ function _efPlugin(d) {
   return (w === null || w === undefined) ? 0 : w;
 }
 
-// EV charger and heat pump (#62): both are already inside Home, so they are
-// shown as a split of it, never added on. A part is listed only while its
-// source is enabled and its reading is known.
+// EV charger and heat pump (#62): both are already inside Home, so by default
+// they are shown as a split of it, never added on. With the "Show Home without
+// EV and heat pump" setting they are taken off the Home figure instead, and
+// the line lists them as extra. A part is listed only while its source is
+// enabled and its reading is known.
+let _homeExcl = false;
+
+// Watts of the Home figure that are the EV and heat pump right now.
+function _homeLoadsW(d) {
+  let w = 0;
+  if (d.ev_enabled && d.ev_w != null)        w += d.ev_w;
+  if (d.heat_pump_enabled && d.hp_w != null) w += d.hp_w;
+  return w;
+}
+
+// The Home figure to show: the full load, or the rest without EV and heat pump.
+function _homeShown(d, homeTotal) {
+  return d.home_excludes_loads ? Math.max(0, homeTotal - _homeLoadsW(d)) : homeTotal;
+}
+
+// History and Power data carry the full Home; take the parts off it when the
+// setting is on. Done once as the data arrives, so every chart and tooltip
+// agrees. ev/hp are absent or null where unknown, which takes nothing off.
+function _homeExclRows(rows, homeKey, evKey, hpKey) {
+  if (!_homeExcl || !Array.isArray(rows)) return rows;
+  for (const r of rows) {
+    if (r[homeKey] == null) continue;
+    r[homeKey] = Math.max(0, r[homeKey] - (r[evKey] || 0) - (r[hpKey] || 0));
+  }
+  return rows;
+}
+
 function _renderHomeSplit(d, homeTotal) {
   const el = $('v-home-split');
   const evb = $('sbtn-ev'), hpb = $('sbtn-hp');
@@ -2402,9 +2439,14 @@ function _renderHomeSplit(d, homeTotal) {
   if (d.ev_enabled && d.ev_w != null && d.ev_w >= 20)        parts.push('EV ' + fmtW(d.ev_w));
   if (d.heat_pump_enabled && d.hp_w != null && d.hp_w >= 20) parts.push('Heat pump ' + fmtW(d.hp_w));
   el.style.display = parts.length ? '' : 'none';
-  el.textContent = parts.join(' · ');
-  el.title = parts.length ? 'Part of the Home figure. Everything else: ' +
-    fmtW(Math.max(0, homeTotal - (d.ev_w || 0) - (d.hp_w || 0))) : '';
+  if (d.home_excludes_loads) {
+    el.textContent = parts.length ? '+ ' + parts.join(' · ') : '';
+    el.title = parts.length ? 'Not included in the Home figure. Whole house: ' + fmtW(homeTotal) : '';
+  } else {
+    el.textContent = parts.join(' · ');
+    el.title = parts.length ? 'Part of the Home figure. Everything else: ' +
+      fmtW(Math.max(0, homeTotal - _homeLoadsW(d))) : '';
+  }
 }
 
 // ── Flow routing ────────────────────────────────────────────────────────────
@@ -2604,6 +2646,16 @@ function styleRing(id, color, active, glow = 1) {
 // ── Apply live data ─────────────────────────────────────────────────────────
 function applyData(d) {
   liveData  = d;
+  if (!!d.home_excludes_loads !== _homeExcl) {
+    // The setting changed, or is on at first load: History and Power hold
+    // Home as it arrived, so fetch them again rather than undo the deduction.
+    _homeExcl = !!d.home_excludes_loads;
+    loadHistory();
+    if (hourlyDay) {
+      _hourlyDataDay = '';                 // bars refetch when next shown
+      if (powerMode) loadPowerData(true); else loadHourly();
+    }
+  }
   if ('require_auth' in d) _requireAuth = d.require_auth;
   // Footer shows the running backend version (from /api/data) so it can never
   // lag the deployed code. No manual bump needed — it follows APP_VERSION.
@@ -2649,8 +2701,9 @@ function applyData(d) {
   $('v-solar').textContent = fmtW(solarTotal);
 
   // Home - the glow grows with household load
+  // The glow follows the whole house load; the figure follows the setting.
   styleRing('r-home', '#67e8f9', true, 0.6 + Math.min(1.4, homeTotal / 3000));
-  $('v-home').textContent = fmtW(homeTotal);
+  $('v-home').textContent = fmtW(_homeShown(d, homeTotal));
 
   // Battery
   // charge_status IR14: 0=idle 2=charging 3=finishing 5=discharging; null on gateway path
@@ -4675,6 +4728,7 @@ async function loadSettings() {
     $('s-ev-status').style.color = '';
     $('s-ev-status').textContent = s.ev_enabled ? (s.ev_status === 'ok' ? '✓ Reading' : (s.ev_status || '')) : '';
     $('s-hp-enabled').checked = !!s.hp_enabled;
+    $('s-home-excl').checked = !!s.home_excludes_loads;
     $('s-hp-url').value = s.hp_emoncms_url || '';
     $('s-hp-input').value = s.hp_input || '';
     $('s-hp-key').value = '';
@@ -5087,6 +5141,7 @@ async function _doSaveSettings(msgEl) {
     hp_emoncms_url:       $('s-hp-url').value.trim(),
     hp_api_key:           $('s-hp-key').value.trim(),
     hp_input:             $('s-hp-input').value.trim(),
+    home_excludes_loads:  $('s-home-excl').checked,
     axle_enabled:         $('s-axle-enabled').checked,
     axle_token:           $('s-axle-token').value.trim(),
     axle_min_soc:         parseInt($('s-axle-minsoc').value) || 20,
@@ -5530,7 +5585,7 @@ function setPeriod(p) {
 async function loadHistory() {
   try {
     const r = await fetch('/api/history?period='+histPeriod+'&offset='+histOffset, {cache:'no-store'});
-    histData = await r.json();
+    histData = _homeExclRows(await r.json(), 'home_kwh', 'ev_kwh', 'hp_kwh');
   } catch(e) { histData = []; }
   renderHistory();
 }
@@ -5867,7 +5922,7 @@ async function loadHourly() {
   try {
     const r = await fetch('/api/hourly?day=' + encodeURIComponent(hourlyDay), {cache:'no-store'});
     const d = await r.json();
-    hourlyData = d.ok ? d.hours : [];
+    hourlyData = d.ok ? _homeExclRows(d.hours, 'home_kwh', 'ev_kwh', 'hp_kwh') : [];
     _hourlyDataDay = hourlyDay;
   } catch(e) { hourlyData = []; _hourlyDataDay = ''; }
   _hourlyNavSync();
@@ -6129,7 +6184,7 @@ async function loadPowerData(keepView) {
   try {
     const r = await fetch('/api/power?day=' + encodeURIComponent(hourlyDay), {cache:'no-store'});
     const d = await r.json();
-    powerData = d.ok ? d.points : [];
+    powerData = d.ok ? _homeExclRows(d.points, 'home_w', 'ev_w', 'hp_w') : [];
     _powerDay = hourlyDay;
   } catch(e) { if (kept) return; powerData = []; _powerDay = ''; }
   _powerView = kept || { t0: 0, t1: 86400 };  // a new date starts at the full-day view

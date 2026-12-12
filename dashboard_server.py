@@ -167,6 +167,9 @@ HP_ENABLED       = _cfg.getboolean("heat_pump", "enabled",     fallback=False)
 HP_EMONCMS_URL   = _cfg.get(       "heat_pump", "emoncms_url", fallback="").strip()
 HP_API_KEY       = _cfg.get(       "heat_pump", "api_key",     fallback="").strip()
 HP_INPUT         = _cfg.get(       "heat_pump", "input",       fallback="").strip()
+# Display only: show Home with the EV and heat pump taken off. Stored data,
+# costs and the AI tools keep the full Home figure either way.
+HOME_EXCLUDES_LOADS = _cfg.getboolean("home", "exclude_ev_heat_pump", fallback=False)
 
 # Alexa custom skill (Echo Show). Blank skill_id = /alexa is not served at all.
 ALEXA_SKILL_ID      = _cfg.get(       "alexa", "skill_id",      fallback="").strip()
@@ -5473,6 +5476,7 @@ def api_data():
     data["ecoflow_enabled"] = ECOFLOW_ENABLED
     # EV charger and heat pump (#62): parts of home_w, never added to it.
     data["ev_enabled"], data["heat_pump_enabled"] = EV_ENABLED, HP_ENABLED
+    data["home_excludes_loads"] = HOME_EXCLUDES_LOADS
     if EV_ENABLED:
         data["ev"] = _ev.snapshot(True, _load_kwh_for_day("ev_w", _today_str()))
         data["ev_w"] = data["ev"]["power_w"]
@@ -6462,6 +6466,7 @@ def get_settings():
         "hp_input":           HP_INPUT,
         "hp_configured":      bool(HP_API_KEY),
         "hp_status":          _hp.status,
+        "home_excludes_loads": HOME_EXCLUDES_LOADS,
         "axle_enabled":       AXLE_ENABLED,
         "axle_configured":    bool(AXLE_TOKEN),
         "axle_min_soc":       AXLE_MIN_SOC,
@@ -6787,6 +6792,10 @@ def save_settings():
             _log_event("info", f"Heat pump integration {'enabled' if want else 'disabled'}")
         HP_ENABLED = want
         _set("heat_pump", "enabled", "yes" if want else "no")
+    global HOME_EXCLUDES_LOADS
+    if "home_excludes_loads" in data:
+        HOME_EXCLUDES_LOADS = bool(data["home_excludes_loads"])
+        _set("home", "exclude_ev_heat_pump", "yes" if HOME_EXCLUDES_LOADS else "no")
 
     # ── Axle Energy ───────────────────────────────────────────────────────────
     global AXLE_ENABLED, AXLE_TOKEN, AXLE_MIN_SOC, AXLE_MAX_SOC
@@ -7665,6 +7674,10 @@ def _hourly_rows(day: str) -> list:
             GROUP BY hr
         """, (day,)).fetchall()
 
+        # EV charger / heat pump kWh per hour (#62), only for a column that
+        # has readings that day - a house without them gets no extra keys.
+        loads = {col: _hourly_load_kwh(conn, col, day) for col in ("ev_w", "hp_w")}
+
     last_by_hr = {r["hr"]: r for r in last_rows}
     avg_by_hr  = {r["hr"]: r for r in avg_rows}
 
@@ -7697,7 +7710,35 @@ def _hourly_rows(day: str) -> list:
             "t_battery":    round(a["tb"], 1)  if a and a["tb"]  is not None else None,
             "t_heatsink":   round(a["th"], 1)  if a and a["th"]  is not None else None,
         })
+        for col, key in (("ev_w", "ev_kwh"), ("hp_w", "hp_kwh")):
+            if loads[col] is not None:
+                hours[-1][key] = round(loads[col][h], 3)
     return hours
+
+
+def _hourly_load_kwh(conn, col: str, day: str):
+    """kWh per local hour of `day` from one watts column, integrated the same
+    way as _integrate_kwh (each reading held until the next, gaps over the cap
+    ignored). None when the column has no readings that day."""
+    assert col in _KWH_COLUMNS
+    t0 = int(time.mktime(datetime.strptime(day, "%Y-%m-%d").timetuple()))
+    t1 = t0 + 2 * 86400            # bound only; rows are filtered by local hour below
+    out = [0.0] * 24
+    seen = False
+    prev_ts = None
+    for ts, w in conn.execute(
+            f"SELECT ts, {col} FROM snapshots "
+            f"WHERE ts >= ? AND ts < ? AND {col} IS NOT NULL ORDER BY ts", (t0, t1)):
+        lt = time.localtime(ts)
+        if time.strftime("%Y-%m-%d", lt) != day:
+            break
+        seen = True
+        if prev_ts is not None:
+            gap = ts - prev_ts
+            if 0 < gap <= _EF_KWH_MAX_GAP:
+                out[lt.tm_hour] += (w or 0) * gap / 3600.0 / 1000.0
+        prev_ts = ts
+    return out if seen else None
 
 
 # ── Year in Review ────────────────────────────────────────────────────────────
