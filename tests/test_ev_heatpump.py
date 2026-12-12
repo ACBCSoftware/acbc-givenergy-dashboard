@@ -209,6 +209,27 @@ def test_power_api_carries_parts(env):
 
 # ── settings ──────────────────────────────────────────────────────────────────
 
+def test_live_api_with_ev_and_heat_pump(env, monkeypatch):
+    """Tester report: with the EV charger enabled /api/data returned 500, so
+    the Live and Battery cards went blank. The Axle block assigned a local
+    named _ev, which shadowed the EV source for the whole function."""
+    client, _ = env
+    monkeypatch.setattr(ds, "AXLE_ENABLED", False)
+    monkeypatch.setattr(ds, "_cached", {"home_w": 9000, "soc": 17})
+    ds.EV_ENABLED = ds.HP_ENABLED = True
+    ds._ev.ok(7130, {"plug": "charging"})
+    ds._hp.ok(1290, {})
+    r = client.get("/api/data")
+    assert r.status_code == 200
+    d = r.get_json()
+    assert d["ev_w"] == 7130 and d["hp_w"] == 1290 and d["home_w"] == 9000
+    # And with Axle on as well.
+    monkeypatch.setattr(ds, "AXLE_ENABLED", True)
+    monkeypatch.setattr(ds, "_axle_event", None)
+    r = client.get("/api/data")
+    assert r.status_code == 200 and r.get_json()["ev_w"] == 7130
+
+
 def test_settings_validate(env):
     c, _ = env
     for bad in ({"ev_hub_serial": "12ab"}, {"hp_emoncms_url": "emonpi.local"},

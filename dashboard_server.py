@@ -5442,11 +5442,13 @@ def api_data():
     data["scheduler_status"]      = _sched_last_status
     data["scheduler_task_active"] = _sched_task_active()
     if AXLE_ENABLED:
-        _ev = _axle_event
+        # Not "_ev": assigning that name here would make the EV charger's
+        # _ev local to this whole function and break the EV block below.
+        _axle_ev = _axle_event
         data["axle"] = {"status": _axle_status,
-                        "event": None if not _ev else {
-                            "start": int(_ev["start"]), "end": int(_ev["end"]),
-                            "type": _ev["type"], "opted_out": _ev["opted_out"]}}
+                        "event": None if not _axle_ev else {
+                            "start": int(_axle_ev["start"]), "end": int(_axle_ev["end"]),
+                            "type": _axle_ev["type"], "opted_out": _axle_ev["opted_out"]}}
     # Quick-action state (unauthenticated — just display flags and countdown)
     _now = time.time()
     _qc  = _quick_charge_until    > _now
