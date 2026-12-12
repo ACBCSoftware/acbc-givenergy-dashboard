@@ -7488,6 +7488,19 @@ def sf_lookup_postcode():
 def api_history():
     period = request.args.get("period", "day")
     offset = max(0, int(request.args.get("offset", 0)))
+    # date=YYYY-MM-DD (Day view only) opens that day, e.g. from a Year in Review
+    # tile. Offsets count days that have data, so the server works it out and
+    # hands it back for the Prev/Next buttons to carry on from.
+    jump = request.args.get("date", "")
+    if period == "day" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", jump):
+        _ensure_daily_totals()
+        with _db() as conn:
+            offset = conn.execute("SELECT COUNT(*) FROM daily_totals WHERE day > ?",
+                                  (jump,)).fetchone()[0]
+        rows = _history_rows(period, offset)
+        for r in rows:
+            r["offset"] = offset
+        return jsonify(rows)
     return jsonify(_history_rows(period, offset))
 
 

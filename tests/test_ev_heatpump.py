@@ -332,6 +332,21 @@ def test_history_api_carries_ev_and_hp(env):
     assert month["home_kwh"] == 44.0                     # unchanged: parts are not added on
 
 
+def test_history_jump_to_date(env):
+    """date= opens that day (Year in Review tiles) and hands back its offset,
+    counted in days that have data, for Prev/Next to carry on from."""
+    _totals([("2026-10-01", 0, 0), ("2026-10-03", 0, 0), ("2026-10-04", 0, 0)])
+    c, _ = env
+    d = c.get("/api/history?period=day&date=2026-10-01").get_json()[0]
+    assert d["period"] == "2026-10-01" and d["offset"] == 2
+    prev = c.get("/api/history?period=day&offset=1").get_json()[0]
+    assert prev["period"] == "2026-10-03"
+    d = c.get("/api/history?period=day&date=2026-10-02").get_json()[0]   # no data: the day before
+    assert d["period"] == "2026-10-01"
+    d = c.get("/api/history?period=day&date=nonsense").get_json()[0]     # ignored
+    assert d["period"] == "2026-10-04" and "offset" not in d
+
+
 def test_year_review_loads(env):
     _totals([("2026-10-01", 10.04, 4.0), ("2026-10-02", 0.0, 6.5)])
     d = ds._year_review_data(2026)

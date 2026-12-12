@@ -163,6 +163,8 @@ select optgroup{background:#172035;color:#7fa8cc}
   gap:6px;min-width:0;text-align:center;min-height:110px}
 .yr-badge{font-size:.62rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em}
 .yr-badge.good{color:#4ade80}.yr-badge.bad{color:#f87171}
+.yr-card.yr-link{cursor:pointer}
+.yr-card.yr-link:hover{border-color:#f59e0b}
 .yr-val{font-size:1.25rem;font-weight:700;color:var(--text);line-height:1.1}
 .yr-val.is-cost{color:#f87171}.yr-val.is-income{color:#4ade80}
 #yr-proj-note{font-size:.68rem;color:var(--muted);text-align:center;padding:2px 4px}
@@ -5582,10 +5584,29 @@ function setPeriod(p) {
   loadHistory();
 }
 
+// Year in Review tiles: open that day in History. Tiled, the History tile is
+// already on screen; on a phone it opens the History view, and Back returns
+// to Year in Review.
+let _histJumpDate = null, _histFromYr = false;
+function openHistoryDay(iso) {
+  _histJumpDate = iso;
+  histPeriod = 'day';
+  histOffset = 0;
+  document.querySelectorAll('.period-btn').forEach(b =>
+    b.classList.toggle('active', b.dataset.p === 'day'));
+  if (_isTiled) { loadHistory(); return; }
+  _histFromYr = true;
+  showView('history');
+}
+
 async function loadHistory() {
+  const jump = _histJumpDate;
+  _histJumpDate = null;
   try {
-    const r = await fetch('/api/history?period='+histPeriod+'&offset='+histOffset, {cache:'no-store'});
+    const r = await fetch('/api/history?period='+histPeriod+'&offset='+histOffset
+      + (jump ? '&date='+jump : ''), {cache:'no-store'});
     histData = _homeExclRows(await r.json(), 'home_kwh', 'ev_kwh', 'hp_kwh');
+    if (jump && histData.length && histData[0].offset != null) histOffset = histData[0].offset;
   } catch(e) { histData = []; }
   renderHistory();
 }
@@ -5860,7 +5881,11 @@ document.querySelectorAll('#tiles .tile').forEach(tile =>
   })
 );
 
-$('hist-back').addEventListener('click', () => showView('live'));
+$('hist-back').addEventListener('click', () => {
+  const v = _histFromYr ? 'yr-review' : 'live';
+  _histFromYr = false;
+  showView(v);
+});
 
 document.querySelectorAll('.period-btn').forEach(b =>
   b.addEventListener('click', () => setPeriod(b.dataset.p)));
@@ -6258,8 +6283,11 @@ function _yrFmtSigned(pence, sym) {
   return (pence < 0 ? '-' : '') + sym + Math.abs(pence / 100).toFixed(2);
 }
 
-function _yrCard(badge, badgeCls, valText, subText, subCls, dateText, valCls) {
-  return `<div class="yr-card">
+// A card with `iso` (its day) opens that day in History when clicked.
+function _yrCard(badge, badgeCls, valText, subText, subCls, dateText, valCls, iso) {
+  const link = iso ? ` yr-link" role="button" tabindex="0" title="Open this day in History"
+    onclick="openHistoryDay('${iso}')" onkeydown="if(event.key==='Enter')openHistoryDay('${iso}')` : '';
+  return `<div class="yr-card${link}">
     <div class="yr-badge ${badgeCls}">${badge}</div>
     <div class="yr-val ${valCls||''}">${valText}</div>
     ${subText ? `<div class="yr-sub ${subCls||''}">${subText}</div>` : ''}
@@ -6327,8 +6355,8 @@ function _renderYearReview(d) {
     <div class="yr-sec">
       <div class="yr-sec-title">${_icSun}Solar generation</div>
       <div class="yr-cards">
-        ${sb ? _yrCard('Best day','good', sb.kwh+' kWh', '', '', _yrFmtDate(sb.date)) : ''}
-        ${sw ? _yrCard('Worst day','bad',  sw.kwh+' kWh', '', '', _yrFmtDate(sw.date)) : ''}
+        ${sb ? _yrCard('Best day','good', sb.kwh+' kWh', '', '', _yrFmtDate(sb.date), '', sb.date) : ''}
+        ${sw ? _yrCard('Worst day','bad',  sw.kwh+' kWh', '', '', _yrFmtDate(sw.date), '', sw.date) : ''}
       </div>
     </div>
     <div class="yr-sec">
@@ -6336,17 +6364,17 @@ function _renderYearReview(d) {
       <div class="yr-cards">
         ${eb ? _yrCard('Best export','good', eb.kwh+' kWh',
             eb.export_income_p ? 'Income: '+_yrFmtCost(eb.export_income_p,sym) : '', '',
-            _yrFmtDate(eb.date)) : ''}
+            _yrFmtDate(eb.date), '', eb.date) : ''}
         ${iw ? _yrCard('Worst import','bad', iw.kwh+' kWh',
             iw.import_cost_p ? 'Cost: '+_yrFmtCost(iw.import_cost_p,sym) : '', 'cost',
-            _yrFmtDate(iw.date)) : ''}
+            _yrFmtDate(iw.date), '', iw.date) : ''}
       </div>
     </div>
     <div class="yr-sec">
       <div class="yr-sec-title">${_icHome}Home consumption</div>
       <div class="yr-cards">
-        ${hb ? _yrCard('Most efficient','good', hb.kwh+' kWh', 'Lowest use day', '', _yrFmtDate(hb.date)) : ''}
-        ${hw ? _yrCard('Highest demand','bad',  hw.kwh+' kWh', 'Most used day',  'cost', _yrFmtDate(hw.date)) : ''}
+        ${hb ? _yrCard('Most efficient','good', hb.kwh+' kWh', 'Lowest use day', '', _yrFmtDate(hb.date), '', hb.date) : ''}
+        ${hw ? _yrCard('Highest demand','bad',  hw.kwh+' kWh', 'Most used day',  'cost', _yrFmtDate(hw.date), '', hw.date) : ''}
       </div>
     </div>
     ${_yrLoadsSec(d.loads, _icBolt)}
@@ -6383,7 +6411,7 @@ async function loadYearReview(quiet) {
   }
 }
 
-$('yr-back').addEventListener('click', () => showView('history'));
+$('yr-back').addEventListener('click', () => { _histFromYr = false; showView('history'); });
 
 function _wireYrTabs() {
   $('yr-year-tabs').querySelectorAll('.yr-tab').forEach(btn => {
