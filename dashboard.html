@@ -445,6 +445,8 @@ body:not(.tiled) #hdr-left-row .qa-btn{flex:0 1 auto;min-width:0;min-height:0;pa
 .node-val{font-weight:700;text-align:center;white-space:nowrap;line-height:1.15;margin:4px 0 1px}
 .node-lbl{font-size:.78rem;text-align:center;white-space:nowrap;color:var(--muted);}
 .node-sub{font-size:.72rem;text-align:center;white-space:nowrap;margin-top:3px;transition:color .5s}
+/* .node ignores the mouse; this line takes it so its tooltip shows */
+#v-home-split{pointer-events:auto;cursor:help}
 
 /* Home node is centred differently — pin ring centre to position */
 #n-home{transform:translate(-50%,-50%)}
@@ -2210,6 +2212,8 @@ body.tiled #hist-series-row{flex-basis:100%}
         <button class="sbtn" data-hs="grid_out_kwh"><span class="sdot" style="background:#4ade80"></span>Grid Out</button>
         <button class="sbtn" data-hs="bat_chg_kwh"><span class="sdot" style="background:#818cf8"></span>Bat Chg</button>
         <button class="sbtn" data-hs="bat_dis_kwh"><span class="sdot" style="background:#c084fc"></span>Bat Dis</button>
+        <button class="sbtn active" data-hs="ev_kwh" id="hrbtn-ev" style="display:none"><span class="sdot" style="background:#f472b6"></span>EV</button>
+        <button class="sbtn active" data-hs="hp_kwh" id="hrbtn-hp" style="display:none"><span class="sdot" style="background:#2dd4bf"></span>Heat pump</button>
         <button class="sbtn active" id="hourly-soc-btn"><span class="sdot" style="background:#fbbf24"></span>Battery %</button>
       </div>
     </div>
@@ -2437,18 +2441,39 @@ function _renderHomeSplit(d, homeTotal) {
   if (evb) evb.style.display = d.ev_enabled ? '' : 'none';
   if (hpb) hpb.style.display = d.heat_pump_enabled ? '' : 'none';
   if (!el) return;
-  const parts = [];
-  if (d.ev_enabled && d.ev_w != null && d.ev_w >= 20)        parts.push('EV ' + fmtW(d.ev_w));
-  if (d.heat_pump_enabled && d.hp_w != null && d.hp_w >= 20) parts.push('Heat pump ' + fmtW(d.hp_w));
+  const parts = [];   // [full label, short label, watts]
+  if (d.ev_enabled && d.ev_w != null && d.ev_w >= 20)        parts.push(['EV', 'EV', d.ev_w]);
+  if (d.heat_pump_enabled && d.hp_w != null && d.hp_w >= 20) parts.push(['Heat pump', 'HP', d.hp_w]);
   el.style.display = parts.length ? '' : 'none';
-  if (d.home_excludes_loads) {
-    el.textContent = parts.length ? '+ ' + parts.join(' · ') : '';
-    el.title = parts.length ? 'Not included in the Home figure. Whole house: ' + fmtW(homeTotal) : '';
-  } else {
-    el.textContent = parts.join(' · ');
-    el.title = parts.length ? 'Part of the Home figure. Everything else: ' +
-      fmtW(Math.max(0, homeTotal - _homeLoadsW(d))) : '';
-  }
+  const text = short => (d.home_excludes_loads && parts.length ? '+ ' : '')
+    + parts.map(p => (short ? p[1] : p[0]) + ' ' + fmtW(p[2])).join(' · ');
+  // A narrow Live tile puts the line under the battery and grid rings, which
+  // hide its ends: fall back to "HP" there (the tooltip still spells it out).
+  // Checked again next frame, once the rings have been laid out.
+  const tip = !parts.length ? '' : d.home_excludes_loads
+    ? 'Not included in the Home figure. Whole house: ' + fmtW(homeTotal)
+    : 'Part of the Home figure. Everything else: ' + fmtW(Math.max(0, homeTotal - _homeLoadsW(d)));
+  const fit = () => {
+    el.textContent = text(false);
+    const short = parts.length > 0 && _homeSplitClipped(el);
+    if (short) el.textContent = text(true);
+    el.title = tip + (short && el.textContent.includes('HP') ? ' (HP = heat pump)' : '');
+  };
+  fit();
+  requestAnimationFrame(fit);
+}
+
+// True when the Home split line runs under the battery or grid ring.
+function _homeSplitClipped(el) {
+  const r = el.getBoundingClientRect();
+  if (!r.width) return false;
+  return ['r-battery', 'r-grid'].some(id => {
+    const ring = $(id);
+    if (!ring) return false;
+    const g = ring.getBoundingClientRect();
+    return g.width && r.bottom > g.top && r.top < g.bottom
+        && r.left < g.right + 4 && r.right > g.left - 4;
+  });
 }
 
 // ── Flow routing ────────────────────────────────────────────────────────────
@@ -5929,7 +5954,7 @@ window.addEventListener('orientationchange', () => {
 // ── Hourly breakdown ──────────────────────────────────────────────────────────
 let hourlyDay    = '';        // 'YYYY-MM-DD'
 let hourlyData   = [];        // 24 hour objects
-let hourlyActive = new Set(['solar_kwh','home_kwh']);
+let hourlyActive = new Set(['solar_kwh','home_kwh','ev_kwh','hp_kwh']);
 let hourlyShowSoc = true;
 let _hourlyScrolledDay = '';  // auto-scroll the view once per day shown
 
@@ -6065,6 +6090,11 @@ function drawHourlyChart() {
     const y = PT + cH - (i/4)*cH;
     c.beginPath(); c.moveTo(LPAD,y); c.lineTo(LPAD+plotW,y); c.stroke();
   }
+
+  // EV / heat pump buttons: shown while the integration is on or the day has some
+  const _hrHas = k => hourlyData.some(h => (h[k] || 0) > 0);
+  $('hrbtn-ev').style.display = (_hrHas('ev_kwh') || (liveData && liveData.ev_enabled)) ? '' : 'none';
+  $('hrbtn-hp').style.display = (_hrHas('hp_kwh') || (liveData && liveData.heat_pump_enabled)) ? '' : 'none';
 
   // Bars
   const ns = active.length;
