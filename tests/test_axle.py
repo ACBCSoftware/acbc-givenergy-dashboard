@@ -47,6 +47,17 @@ ECO = {"mode": "baseline"}
 PEAK = {"mode": "export", "stop_soc": 40, "power_pct": 50, "slot_start": "16:00", "slot_end": "19:00"}
 
 
+PREP = "Getting ready for the Axle event "     # + the event's day and start time
+
+
+def is_prep(o):
+    return isinstance(o, dict) and o["axle"].startswith(PREP)
+
+
+def is_prep_hold(o):
+    return is_prep(o) and o["mode"] == "hold" and len(o) == 2
+
+
 def plan(base, e, now, soc, rules=()):
     return ds._axle_plan(base, e, now, soc, list(rules), CAP)
 
@@ -106,6 +117,7 @@ def test_evening_event_may_use_the_reserve():
 def test_peak_export_keeps_enough_for_later_peak_event():
     o = plan(PEAK, ev(T(4, 18), T(4, 19)), T(4, 16, 30), 75)
     assert o["stop_soc"] == 56                    # 40 + 3 kWh / 19 kWh
+    assert o["axle"] == PREP + "Fri 18:00"        # labelled as getting ready, not the event
 
 
 def test_peak_export_untouched_when_a_charge_comes_first():
@@ -120,7 +132,7 @@ def test_peak_export_untouched_when_a_charge_comes_first():
 def test_no_hold_before_a_scheduled_charge():
     e = ev(T(5, 4), T(5, 5))
     assert plan(ECO, e, T(4, 22, 30), 80, [CHARGE_0200]) is None
-    assert plan(ECO, e, T(4, 22, 30), 80) == {"mode": "hold", "axle": True}
+    assert is_prep_hold(plan(ECO, e, T(4, 22, 30), 80))
 
 
 def test_peak_export_untouched_when_evening_event_needs_less():
@@ -157,7 +169,7 @@ def test_top_up_must_finish_before_the_peak():
 
 def test_never_charges_in_the_peak():
     o = plan(ECO, ev(T(4, 19, 30), T(4, 20, 30)), T(4, 17), 25)
-    assert o == {"mode": "hold", "axle": True}    # holds, no charge
+    assert is_prep_hold(o)    # holds, no charge
 
 
 def test_after_peak_top_up_before_evening_event():
@@ -170,7 +182,7 @@ def test_waits_for_the_overnight_charge():
 
 
 def test_holds_instead_of_eco_in_the_last_6_hours():
-    assert plan(ECO, ev(T(4, 22), T(4, 23)), T(4, 19, 30), 80) == {"mode": "hold", "axle": True}
+    assert is_prep_hold(plan(ECO, ev(T(4, 22), T(4, 23)), T(4, 19, 30), 80))
     assert plan(ECO, ev(T(5, 8), T(5, 9)), T(4, 19, 30), 80) is None
 
 

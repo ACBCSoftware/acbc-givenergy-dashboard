@@ -4582,17 +4582,21 @@ def _axle_plan(base: dict, ev: "dict | None", now: float, soc: "float | None",
     need = int(min(AXLE_MAX_SOC, math.ceil(need)))
     mode = base.get("mode")
     soon = until <= 6 * 3600
-    hold = {"mode": "hold", "axle": True}
+    # Before the event the "axle" flag carries a label, so the log doesn't read as
+    # if the event were running now (14 Dec 2026: a change made at 16:00 for the
+    # next day's 16:00 event was logged as "Axle event: ...").
+    prep = "Getting ready for the Axle event " + time.strftime("%a %H:%M", time.localtime(start))
+    hold = {"mode": "hold", "axle": prep}
     charge_first = _charge_rule_starts_between(rules, now, start)
 
     if mode == "export":
         if charge_first:
             return None                          # the scheduled charge refills it
         stop = base.get("stop_soc") or 4
-        return {**base, "stop_soc": need, "axle": True} if stop < need else None
+        return {**base, "stop_soc": need, "axle": prep} if stop < need else None
     if mode == "charge":
         tgt = base.get("target_soc") or 100
-        return {**base, "target_soc": need, "axle": True} if tgt < need else None
+        return {**base, "target_soc": need, "axle": prep} if tgt < need else None
 
     # hold / baseline
     keep = hold if (mode == "baseline" and soon and not charge_first) else None
@@ -4612,7 +4616,7 @@ def _axle_plan(base: dict, ev: "dict | None", now: float, soc: "float | None",
     return {"mode": "charge", "target_soc": need, "power_pct": 50,
             "slot_start": time.strftime("%H:%M", time.localtime(blk)),
             "slot_end": time.strftime("%H:%M", time.localtime(deadline)),
-            "axle": True}
+            "axle": prep}
 
 
 def _sched_floor(floor: int) -> int:
@@ -5272,8 +5276,9 @@ def _sched_apply(desired: dict) -> None:
                                     and not _limit_uses_ac_pair(_inverter_profile)
                                     and _limit_capacity_wh() is None)
         slave, writes, summary = _sched_compute_writes(desired)
-        if desired.get("axle"):
-            summary = "Axle event: " + summary
+        axle = desired.get("axle")
+        if axle:      # True while the event runs, a "Getting ready ..." label before it
+            summary = (axle if isinstance(axle, str) else "Axle event") + ": " + summary
     except Exception as exc:
         _sched_last_status = f"error: {exc}"
         log.warning("Scheduler apply failed (will retry): %s", exc)
