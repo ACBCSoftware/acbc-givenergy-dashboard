@@ -4561,7 +4561,9 @@ def _axle_plan(base: dict, ev: "dict | None", now: float, soc: "float | None",
       export from dipping below `need`; hold instead of Eco in the 6 h before;
       and if still short, top up from the grid as late as possible - never inside
       the no-charge window (the peak) and never when a scheduled charge comes
-      first."""
+      first. A scheduled charge before the event refills the battery anyway, so
+      until then exports and Eco are left alone (14 Dec 2026: a 16:00 export was
+      held at 56% for the next day's event, with the 01:00 charge in between)."""
     if not ev or ev["type"] != "export" or ev["opted_out"] or now >= ev["end"]:
         return None
     start, end = ev["start"], ev["end"]
@@ -4581,8 +4583,11 @@ def _axle_plan(base: dict, ev: "dict | None", now: float, soc: "float | None",
     mode = base.get("mode")
     soon = until <= 6 * 3600
     hold = {"mode": "hold", "axle": True}
+    charge_first = _charge_rule_starts_between(rules, now, start)
 
     if mode == "export":
+        if charge_first:
+            return None                          # the scheduled charge refills it
         stop = base.get("stop_soc") or 4
         return {**base, "stop_soc": need, "axle": True} if stop < need else None
     if mode == "charge":
@@ -4590,7 +4595,7 @@ def _axle_plan(base: dict, ev: "dict | None", now: float, soc: "float | None",
         return {**base, "target_soc": need, "axle": True} if tgt < need else None
 
     # hold / baseline
-    keep = hold if (mode == "baseline" and soon) else None
+    keep = hold if (mode == "baseline" and soon and not charge_first) else None
     if soc is None or soc >= need:
         return keep
     # Charging must finish before the event or the no-charge window, whichever is first.

@@ -108,6 +108,21 @@ def test_peak_export_keeps_enough_for_later_peak_event():
     assert o["stop_soc"] == 56                    # 40 + 3 kWh / 19 kWh
 
 
+def test_peak_export_untouched_when_a_charge_comes_first():
+    # 14 Dec 2026: the 16:00 peak export stopped at 56% for the next day's 16:00
+    # event, though the 01:00 charge refills the battery before it.
+    charge_0100 = {**CHARGE_0200, "start": "01:00"}
+    e = ev(T(5, 16), T(5, 17))
+    assert plan(PEAK, e, T(4, 16), 95, [charge_0100]) is None
+    assert plan(PEAK, e, T(4, 16), 95)["stop_soc"] == 56      # no charge: still kept
+
+
+def test_no_hold_before_a_scheduled_charge():
+    e = ev(T(5, 4), T(5, 5))
+    assert plan(ECO, e, T(4, 22, 30), 80, [CHARGE_0200]) is None
+    assert plan(ECO, e, T(4, 22, 30), 80) == {"mode": "hold", "axle": True}
+
+
 def test_peak_export_untouched_when_evening_event_needs_less():
     assert plan(PEAK, ev(T(4, 19, 30), T(4, 20, 30)), T(4, 16, 30), 75) is None   # needs 36
 
