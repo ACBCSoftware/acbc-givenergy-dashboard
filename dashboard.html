@@ -4548,16 +4548,38 @@ const _AUTO_EXPORT_SOURCES = new Set([
   'octopus_agile', 'octopus_flux', 'octopus_intelligent_flux'
 ]);
 
+// True if some minute of the day is priced at 0, resolved the way the server does
+// (_tariff_import_rate / _tariff_export_rate): the first window with an import
+// rate above 0 that covers the minute gives the rate, else the single rate.
+function _touHasZeroRate(body, kind) {
+  const flat = kind === 'import' ? body.import_rate_p : body.export_rate_p;
+  const toMin = t => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ''); return m ? (+m[1]) * 60 + (+m[2]) : null; };
+  const wins = body.tou_windows.filter(w => w.rate_p > 0)
+    .map(w => ({ s: toMin(w.start), e: toMin(w.end), w }))
+    .filter(x => x.s !== null && x.e !== null && x.s !== x.e);
+  for (let t = 0; t < 1440; t++) {
+    const hit = wins.find(x => x.s < x.e ? (t >= x.s && t < x.e) : (t >= x.s || t < x.e));
+    const rate = hit ? (kind === 'import' ? hit.w.rate_p : hit.w.export_rate_p) : flat;
+    if (!(rate > 0)) return true;
+  }
+  return false;
+}
+
 async function saveTariff() {
   const body = _buildTariffBody();
   const src  = body.tariff_source;
 
-  // Warn about rates that won't be auto-fetched but are still 0
+  // Warn about rates that won't be auto-fetched but are still 0. With time-of-use
+  // windows the single rate only covers the times no window does (#62), so only
+  // warn if some time of day really ends up at 0.
   const missing = [];
-  if (!_AUTO_IMPORT_SOURCES.has(src) && body.import_rate_p === 0)
-    missing.push('Import rate (p/kWh) — not auto-fetched for this tariff');
-  if (!_AUTO_EXPORT_SOURCES.has(src) && body.export_rate_p === 0)
-    missing.push('Export rate (p/kWh) — not auto-fetched for this tariff');
+  const hasTou = body.tou_windows.some(w => w.rate_p > 0);
+  if (!_AUTO_IMPORT_SOURCES.has(src) && _touHasZeroRate(body, 'import'))
+    missing.push(hasTou ? 'Import rate (p/kWh) — 0 at times no time-of-use window covers'
+                        : 'Import rate (p/kWh) — not auto-fetched for this tariff');
+  if (!_AUTO_EXPORT_SOURCES.has(src) && _touHasZeroRate(body, 'export'))
+    missing.push(hasTou ? 'Export rate (p/kWh) — 0 at some times of day (check each window\'s export rate)'
+                        : 'Export rate (p/kWh) — not auto-fetched for this tariff');
 
   const _doSaveTariff = async () => {
     try {
