@@ -365,3 +365,102 @@ def test_free_slot_scans_read_the_slot_registers(ds, monkeypatch):
     assert free and (s_hr, e_hr) == ds._DISCHARGE_SLOT_HR[2]
     ds._qa_find_free_charge_slot(0x11, "single_phase_extended")
     assert seen[2] == [(243, 26)]
+
+
+# ── Watchdog and reconnects with a slow poll (Hybrid Gen 3, Dec 2026) ────────
+# A 60 s poll with a fixed 30 s watchdog dropped the connection after every
+# reading: ~36 s per cycle, ~3,400 reconnects in 42 h, then the dongle stopped
+# taking connections at all.
+
+class _Halt(BaseException):
+    """Not an Exception, so _run_listen's handler can't swallow it."""
+
+
+def _fake_dongle(ds, monkeypatch, poll, answer_after_first=True, stop_at=400.0):
+    """Drive _run_listen on a fake clock. The fake socket answers each poke one
+    second later (or only the first, if answer_after_first is False)."""
+    import types
+    clock = {"t": 1000.0}
+    conns, pokes, sleeps = [], [], []
+
+    class Sock:
+        def __init__(self):
+            self.pending = 0
+            self.answered = 0
+        def settimeout(self, t): pass
+        def sendall(self, b): pass
+        def close(self): pass
+        def recv(self, n):
+            clock["t"] += 1.0
+            if clock["t"] - 1000.0 > stop_at:
+                raise _Halt()
+            if self.pending and (answer_after_first or self.answered == 0):
+                self.pending -= 1
+                self.answered += 1
+                return b"F"
+            raise ds.socket.timeout()
+
+    def connect(*a, **k):
+        s = Sock()
+        conns.append(clock["t"])
+        return s
+
+    def poke(s):
+        s.pending += 1
+        pokes.append(clock["t"])
+
+    def sleep(secs):
+        sleeps.append(secs)
+        clock["t"] += secs
+
+    def frames(buf):
+        out = [bytes(buf)] if buf else []
+        buf.clear()
+        return out
+
+    fake_time = types.SimpleNamespace(time=lambda: clock["t"], sleep=sleep,
+                                      localtime=ds.time.localtime, strftime=ds.time.strftime,
+                                      monotonic=ds.time.monotonic)
+    monkeypatch.setattr(ds, "time", fake_time)
+    monkeypatch.setattr(ds, "POLL_INTERVAL", poll)
+    monkeypatch.setattr(ds.socket, "create_connection", connect)
+    monkeypatch.setattr(ds, "_send_pokes", poke)
+    monkeypatch.setattr(ds, "_pop_data_frames", frames)
+    monkeypatch.setattr(ds, "_is_heartbeat_frame", lambda f: False)
+    monkeypatch.setattr(ds, "_decode_listen_frame", lambda f: {"solar_w": 0, "soc": 50})
+    monkeypatch.setattr(ds, "_handle_reading", lambda d, st: st.update(offline=False))
+    for name in ("_maybe_weather", "_maybe_solar_forecast", "_maybe_check_update",
+                 "_maybe_quick_action_tick"):
+        monkeypatch.setattr(ds, name, lambda: None)
+    monkeypatch.setattr(ds, "_log_event", lambda *a, **k: None)
+    monkeypatch.setattr(ds, "_inverter_slave", 0x11)
+    st = {"offline": False}
+    with pytest.raises(_Halt):
+        ds._run_listen(st)
+    return conns, pokes, sleeps, st
+
+
+def test_slow_poll_keeps_one_connection(ds, monkeypatch):
+    conns, pokes, _, _ = _fake_dongle(ds, monkeypatch, poll=60)
+    assert len(conns) == 1                      # was a reconnect every ~36 s
+    assert len(pokes) >= 6                      # asked every 60 s for 400 s
+
+
+def test_stale_limit_follows_the_poll_interval(ds, monkeypatch):
+    for poll, limit in ((5, 30), (10, 30), (20, 40), (60, 80), (300, 320)):
+        monkeypatch.setattr(ds, "POLL_INTERVAL", poll)
+        assert ds._listen_stale_after() == limit
+
+
+def test_silent_dongle_still_dropped_after_one_interval(ds, monkeypatch):
+    conns, _, _, _ = _fake_dongle(ds, monkeypatch, poll=60, answer_after_first=False,
+                                  stop_at=200)
+    gaps = [b - a for a, b in zip(conns, conns[1:])]
+    assert gaps and all(80 <= g <= 90 for g in gaps)   # 80 s stale + 5 s wait
+
+
+def test_repeated_quick_drops_back_off(ds, monkeypatch):
+    st = {}
+    delays = [ds._listen_retry_delay(st, lived=40) for _ in range(9)]
+    assert delays == [5, 5, 5, 10, 20, 40, 80, 160, 300]
+    assert ds._listen_retry_delay(st, lived=600) == 5    # a good connection resets it

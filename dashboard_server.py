@@ -2988,6 +2988,25 @@ def _detect_on_socket(s, slave: int) -> None:
         log.warning("In-socket detection failed: %s", exc)
 
 
+def _listen_stale_after() -> float:
+    """Seconds without a decodable frame before the listen loop gives up on the
+    connection. The inverter is only asked every POLL_INTERVAL, so the limit must
+    outlast one interval: a fixed 30 s with a 60 s poll dropped the connection
+    after every single reading - ~2,000 reconnects a day, until the dongle stopped
+    taking connections at all (Hybrid Gen 3, Dec 2026)."""
+    return max(30.0, POLL_INTERVAL + 20.0)
+
+
+def _listen_retry_delay(st: dict, lived: float) -> float:
+    """Wait before reconnecting. A connection that lasted 5 min resets the count;
+    short-lived ones back off (5 s three times, then 10, 20 ... up to 5 min), so
+    a dongle that keeps dropping us is never hammered with reconnects."""
+    if lived >= 300:
+        st["quick_drops"] = 0
+    st["quick_drops"] = st.get("quick_drops", 0) + 1
+    return float(min(300, 5 * 2 ** max(0, st["quick_drops"] - 3)))
+
+
 def _run_listen(st: dict):
     """Poke-and-listen loop (Gen2 + Gen3). Sends the static read request to
     trigger the inverter, then decodes the input-register frames it emits.
@@ -3001,6 +3020,7 @@ def _run_listen(st: dict):
         last_proc = 0.0
         last_frame = time.time()
         s = None
+        conn_t0 = time.time()
         try:
             s = socket.create_connection((INVERTER_IP, INVERTER_PORT), timeout=15)
             # 1 s, not 3: reads and writes queued for this socket (#63) are
@@ -3089,11 +3109,11 @@ def _run_listen(st: dict):
                         raise ConnectionError("reconnect after snapshot poll")
                 if _sock_read_reqs and _inverter_slave:
                     _serve_sock_reads(s, _inverter_slave)
-                # Offline watchdog: no decodable frame for 30s.
-                # We poke every 10s so frames should arrive every ~10s.
-                # 30s = 3x poke interval -- enough margin, fast enough recovery.
-                if now - last_frame > 30:
-                    raise ConnectionError("no inverter data for 30s")
+                # Offline watchdog: no decodable frame for 30 s, or for one poll
+                # interval plus 20 s when polling is slower (_listen_stale_after).
+                stale = _listen_stale_after()
+                if now - last_frame > stale:
+                    raise ConnectionError(f"no inverter data for {stale:.0f}s")
         except Exception as exc:
             # Close the dead socket before reconnecting (#63). Left open, the
             # dongle may still count it as its one client while we dial again.
@@ -3112,13 +3132,22 @@ def _run_listen(st: dict):
                 # no fault event (the listen loop will be back within a couple of seconds).
                 _snap_poll_reconnect = False
                 time.sleep(1)
-            elif not st.get("offline"):
+                continue
+            delay = _listen_retry_delay(st, time.time() - conn_t0)
+            if not st.get("offline"):
                 log.warning("Lost inverter data stream: %s", msg)
                 _log_event("fault", f"Lost connection to inverter: {msg}")
                 st["offline"] = True
-                time.sleep(5)
-            else:
-                time.sleep(5)
+                st["offline_since"] = st["offline_note"] = time.time()
+            elif time.time() - st.get("offline_note", 0) >= 1800:
+                # Still down: say so every 30 min, so a dongle that has stopped
+                # taking connections doesn't leave hours of silence in the log.
+                st["offline_note"] = time.time()
+                log.warning("Still no inverter data after %d min (last error: %s)",
+                            (time.time() - st.get("offline_since", time.time())) // 60, msg)
+            if delay > 5:
+                log.info("Inverter connection keeps dropping - waiting %ds before reconnecting", delay)
+            time.sleep(delay)
 
 def _probe_listen() -> bool:
     """Send a poke and see if the inverter emits a decodable input-register
